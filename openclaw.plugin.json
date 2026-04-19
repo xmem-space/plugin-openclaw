@@ -1,0 +1,179 @@
+{
+  "id": "memtap",
+  "name": "xmem",
+  "kind": "tool",
+  "postInstall": {
+    "message": "xmem installed! Add 'memtap' to tools.allow in your config:\n\n  tools: { allow: [\"memtap\"] }\n\nThen configure your API key:\n\n  plugins.entries.memtap.config.apiKey: \"mt_live_xxx\"\n\nGet your key at https://xmem.space/dashboard"
+  },
+  "version": "6.0.0",
+  "description": "Graph-based long-term memory for OpenClaw agents \u2014 workspace file ingestion, scheduled dream mode, semantic recall, GraphRAG, entity management, decision tracking, neural auto-capture, implicit memory detection, intent patterns, consolidation, profiles, and adaptive decay.",
+  "defaultConfig": {
+    "serverUrl": "https://api.xmem.space",
+    "autoCapture": true,
+    "captureEnabled": true,
+    "captureMinLength": 80,
+    "bulletinOnBoot": true,
+    "dreamEnabled": true,
+    "dreamTime": "03:00"
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "serverUrl": {
+        "type": "string",
+        "description": "xmem REST API base URL"
+      },
+      "apiKey": {
+        "type": "string",
+        "description": "xmem API key for authentication (mt_live_xxx or mt_test_xxx)",
+        "sensitive": true
+      },
+      "agentId": {
+        "type": "string",
+        "description": "Agent identity for memory scoping (defaults to OpenClaw agent id)"
+      },
+      "autoCapture": {
+        "type": "boolean",
+        "description": "Automatically extract memories from conversations (alias for captureEnabled)"
+      },
+      "captureEnabled": {
+        "type": "boolean",
+        "description": "Enable server-side auto-capture of memories from conversations (default true)"
+      },
+      "captureMinLength": {
+        "type": "number",
+        "description": "Minimum message length to trigger capture (default 80 chars)"
+      },
+      "debug": {
+        "type": "boolean",
+        "description": "Enable debug logging for capture and other operations"
+      },
+      "bulletinOnBoot": {
+        "type": "boolean",
+        "description": "Inject a memory bulletin into agent bootstrap context"
+      },
+      "bulletinTopics": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Topics to include in the bootstrap bulletin"
+      },
+      "llmUrl": {
+        "type": "string",
+        "description": "OpenAI-compatible endpoint for auto-capture LLM calls"
+      },
+      "llmModel": {
+        "type": "string",
+        "description": "Model for memory extraction (default: claude-sonnet-4)"
+      },
+      "embeddingUrl": {
+        "type": "string",
+        "description": "Embedding API endpoint for GraphRAG vector search"
+      },
+      "embeddingModel": {
+        "type": "string",
+        "description": "Embedding model name (e.g. text-embedding-3-small)"
+      },
+      "embeddingApiKey": {
+        "type": "string",
+        "description": "API key for the embedding service",
+        "sensitive": true
+      },
+      "decayRate": {
+        "type": "number",
+        "description": "Memory importance decay rate per day (default: 0.005)"
+      },
+      "instructions": {
+        "type": "object",
+        "description": "Content filtering instructions for memory recall and capture",
+        "properties": {
+          "include": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Patterns to prioritize in recall (boost matching memories)"
+          },
+          "exclude": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Patterns to exclude from recall results"
+          }
+        }
+      },
+      "dreamEnabled": {
+        "type": "boolean",
+        "description": "Enable scheduled dream mode consolidation (default true)"
+      },
+      "dreamTime": {
+        "type": "string",
+        "description": "Time for dream mode consolidation in HH:MM format (default: '03:00' UTC)"
+      }
+    }
+  },
+  "uiHints": {
+    "serverUrl": {
+      "label": "xmem Server URL",
+      "placeholder": "https://api.xmem.space"
+    },
+    "apiKey": {
+      "label": "API Key",
+      "placeholder": "mt_live_...",
+      "helpText": "Get your API key at xmem.space"
+    },
+    "agentId": {
+      "label": "Agent ID",
+      "placeholder": "main"
+    },
+    "autoCapture": {
+      "label": "Auto-Capture Memories"
+    },
+    "bulletinOnBoot": {
+      "label": "Inject Bulletin on Bootstrap"
+    },
+    "bulletinTopics": {
+      "label": "Bootstrap Bulletin Topics"
+    },
+    "llmUrl": {
+      "label": "LLM Endpoint URL",
+      "placeholder": "https://api.openai.com/v1/chat/completions"
+    },
+    "llmModel": {
+      "label": "LLM Model",
+      "placeholder": "claude-sonnet-4"
+    },
+    "embeddingUrl": {
+      "label": "Embedding API URL",
+      "placeholder": "https://api.openai.com/v1/embeddings"
+    },
+    "embeddingModel": {
+      "label": "Embedding Model",
+      "placeholder": "text-embedding-3-small"
+    },
+    "embeddingApiKey": {
+      "label": "Embedding API Key",
+      "placeholder": "sk-...",
+      "sensitive": true
+    },
+    "decayRate": {
+      "label": "Memory Decay Rate",
+      "placeholder": "0.005"
+    },
+    "instructions": {
+      "label": "Content Filter Instructions",
+      "helpText": "Include/exclude patterns for memory recall filtering"
+    },
+    "dreamEnabled": {
+      "label": "Enable Dream Mode"
+    },
+    "dreamTime": {
+      "label": "Dream Time",
+      "placeholder": "03:00",
+      "helpText": "Time for daily memory consolidation in HH:MM format (UTC)"
+    }
+  }
+}

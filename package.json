@@ -1,0 +1,43 @@
+{
+  "name": "@xmem-space/openclaw-plugin",
+  "version": "6.0.0",
+  "description": "OpenClaw collector plugin for xmem \u2014 graph-based long-term memory for AI agents. Provides 11 tools, auto-capture hooks, onboarding, and dream mode.",
+  "keywords": [
+    "openclaw",
+    "openclaw-plugin",
+    "plugin",
+    "memory",
+    "knowledge-graph",
+    "graphrag",
+    "ai-agents",
+    "long-term-memory",
+    "agent-memory"
+  ],
+  "author": "psifactory LLC <hello@psifactory.io>",
+  "license": "MIT",
+  "homepage": "https://xmem.space",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xmem-space/plugin-openclaw.git"
+  },
+  "bugs": {
+    "url": "https://github.com/xmem-space/plugin-openclaw/issues"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "postinstall": "bash scripts/post-install.sh 2>/dev/null || true"
+  },
+  "files": [
+    "index.ts",
+    "openclaw.plugin.json",
+    "README.md",
+    "scripts/post-install.sh"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

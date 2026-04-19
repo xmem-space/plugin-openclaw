@@ -1,0 +1,3531 @@
+/**
+ * xmem — Graph-based Long-Term Memory Plugin for OpenClaw
+ * v6.0.0 "The Cleanup" — single canonical capture path, duplicate hooks removed
+ *
+ * Tools:
+ *  - memtap_scan          — workspace file scanner (action: workspace|ingest|ingest-all|status|diff)
+ *  - memtap_recall        — semantic graph recall
+ *  - memtap_remember      — store a memory in the graph (supports immutable flag)
+ *  - memtap_health        — server health check and statistics
+ *  - memtap_intent        — intent detection & pattern matching
+ *  - memtap_manage        — memory management (actions: get|update|delete|list-entities|merge-entities|entity-memories|create-edge|graph-overview|graph-gaps|graph-clusters|graph-connections|graph-traverse|decay-report|contradictions|dedup-scan|resolve-contradictions|run-all|attach)
+ *  - memtap_analyze       — analysis tools (actions: graphrag|bulletin|infer|profile|export)
+ *  - memtap_track         — decision tracking (actions: list-decisions|create-decision|resolve-decision|defer-decision|record-outcome|consolidate)
+ *  - memory_recall        — OpenClaw alias for recall
+ *  - memory_store         — OpenClaw alias for remember
+ *  - memory_forget        — OpenClaw alias for delete
+ *  - memory_search        — OpenClaw alias for search
+ *
+ * Supplements (OpenClaw v2026.4.9):
+ *  - MemoryCorpusSupplement  — exposes xmem via standard memory_search tool
+ *  - MemoryPromptSupplement  — injects bulletin as memory prompt section on session start
+ *
+ * Hooks:
+ *  - preMessage         — neuromimetic tiered recall with working memory simulation + adaptive decay reinforcement
+ *                         + proactive surfacing of thematically related memories
+ *                         + decision outcome context injection (learning loop)
+ *  - message_completed  — attention-gated encoding with emotional weighting + auto-category assignment
+ *                         + proactive memory usage tracking with importance reinforcement
+ *  - pre-compact-buffer — periodic + token-threshold + message-count extraction to preserve knowledge before compaction
+ *  - session-end-capture — flush remaining conversation buffer at session end
+ *  - agent:bootstrap    — auto-onboarding (MD scrape on first run) + instructions injection
+ *  - periodic           — persistent dream-cycle (API-backed) + workspace MD capture + neural maintenance
+ *  - session_end        — performance monitoring and neural analytics
+ */
+
+import * as fs from 'fs';
+import * as path from 'path';
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+interface MemTapConfig {
+  serverUrl?: string;
+  apiKey?: string;
+  agentId?: string;
+  autoCapture?: boolean;
+  captureEnabled?: boolean;
+  captureMinLength?: number;
+  debug?: boolean;
+  bulletinOnBoot?: boolean;
+  bulletinTopics?: string[];
+  llmUrl?: string;
+  llmModel?: string;
+  embeddingUrl?: string;
+  embeddingModel?: string;
+  embeddingApiKey?: string;
+  decayRate?: number;
+  dreamEnabled?: boolean;
+  dreamTime?: string;
+  instructions?: {
+    include?: string[];
+    exclude?: string[];
+  };
+}
+
+function getConfig(api: any): MemTapConfig {
+  const entries = api.config?.plugins?.entries ?? {};
+  return entries.memtap?.config ?? {};
+}
+
+function baseUrl(cfg: MemTapConfig): string {
+  const url = (cfg.serverUrl || 'https://api.xmem.space').replace(/\/$/, '');
+  // Ensure /v1 prefix for production API
+  return url.endsWith('/v1') ? url : `${url}/v1`;
+}
+
+function agentId(cfg: MemTapConfig, api: any): string {
+  return cfg.agentId || api.config?.agents?.defaults?.id || 'main';
+}
+
+async function bbFetch(cfg: MemTapConfig, url: string, opts: RequestInit = {}): Promise<any> {
+  const headers: any = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+  
+  // Add API key authentication if available
+  if (cfg.apiKey) {
+    headers['Authorization'] = `Bearer ${cfg.apiKey}`;
+  }
+  
+  const res = await fetch(url, {
+    ...opts,
+    headers,
+  });
+  
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    if (res.status === 401) {
+      throw new Error('xmem authentication failed. Please check your API key.');
+    }
+    throw new Error(`xmem API ${res.status}: ${text}`);
+  }
+  return res.json();
+}
+
+/** Server stores importance as 0-1, we display 1-10 to users */
+function displayImportance(serverValue: number): number {
+  return Math.round(serverValue * 10) || 1;
+}
+
+/** Users provide importance as 1-10, we store as 0-1 */
+function storeImportance(userValue: number): number {
+  return Math.min(1, Math.max(0, userValue / 10));
+}
+
+/** Simple string hash for file diff detection (no crypto import needed) */
+function simpleHash(s: string): string {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) {
+    h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  }
+  return h.toString(36);
+}
+
+/** Workspace files tracking for ingestion */
+interface WorkspaceFileTracker {
+  filename: string;
+  lastHash: string;
+  lastSeen: number;
+}
+
+// Global workspace files tracking (per agent)
+const workspaceFileHashes = new Map<string, Map<string, WorkspaceFileTracker>>();
+
+function getWorkspaceFileTracker(agentId: string): Map<string, WorkspaceFileTracker> {
+  if (!workspaceFileHashes.has(agentId)) {
+    workspaceFileHashes.set(agentId, new Map());
+  }
+  return workspaceFileHashes.get(agentId)!;
+}
+
+// Dream mode scheduling — persisted via xmem API (survives gateway restarts)
+
+/** Fetch lastDreamDate from API (tag system:dream-schedule) */
+async function getLastDreamDate(cfg: MemTapConfig, agent: string): Promise<string> {
+  try {
+    const res = await bbFetch(cfg, `${baseUrl(cfg)}/memories?tags=system:dream-schedule&agent=${agent}&limit=1`);
+    const memories = res.memories || res.results || res || [];
+    const mem = Array.isArray(memories) ? memories[0] : null;
+    return mem?.metadata?.lastDreamDate || mem?.content || '';
+  } catch { return ''; }
+}
+
+/** Persist lastDreamDate to API */
+async function persistDreamDate(cfg: MemTapConfig, agent: string, date: string): Promise<void> {
+  try {
+    // Try to find existing dream-schedule memory
+    const res = await bbFetch(cfg, `${baseUrl(cfg)}/memories?tags=system:dream-schedule&agent=${agent}&limit=1`);
+    const memories = res.memories || res.results || res || [];
+    const existing = Array.isArray(memories) ? memories[0] : null;
+
+    if (existing?.id || existing?._key) {
+      const id = existing.id || existing._key;
+      await bbFetch(cfg, `${baseUrl(cfg)}/memories/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ content: date, metadata: { lastDreamDate: date } }),
+      });
+    } else {
+      await bbFetch(cfg, `${baseUrl(cfg)}/memories`, {
+        method: 'POST',
+        body: JSON.stringify({
+          content: date,
+          agent,
+          type: 'fact',
+          importance: 0.1,
+          tags: ['system:dream-schedule'],
+          metadata: { lastDreamDate: date },
+          source: 'plugin:dream-schedule',
+        }),
+      });
+    }
+  } catch { /* silent */ }
+}
+
+async function shouldRunDreamMode(cfg: MemTapConfig, agent: string): Promise<boolean> {
+  if (cfg.dreamEnabled === false) return false;
+
+  const dreamTime = cfg.dreamTime || '03:00';
+  const now = new Date();
+  const todayDate = now.toISOString().split('T')[0];
+  const currentTime = now.toTimeString().slice(0, 5);
+
+  const lastDate = await getLastDreamDate(cfg, agent);
+  if (lastDate === todayDate) return false;
+
+  const [dreamHour, dreamMinute] = dreamTime.split(':').map(Number);
+  const [currentHour, currentMinute] = currentTime.split(':').map(Number);
+  const dreamMinutes = dreamHour * 60 + dreamMinute;
+  const currentMinutes = currentHour * 60 + currentMinute;
+
+  return Math.abs(dreamMinutes - currentMinutes) <= 30;
+}
+
+async function markDreamCompleted(cfg: MemTapConfig, agent: string): Promise<void> {
+  const todayDate = new Date().toISOString().split('T')[0];
+  await persistDreamDate(cfg, agent, todayDate);
+}
+
+// [v6.0] Files matching these patterns are NEVER sent to the capture API.
+// This is a security guard — passwords, keys, credentials, and similar files
+// must not leak into the knowledge graph.
+const SENSITIVE_FILE_PATTERNS: RegExp[] = [
+  /password/i,
+  /secret/i,
+  /credential/i,
+  /\bkey(s)?\b/i,
+  /\btoken(s)?\b/i,
+  /\bapi[-_.]?key/i,
+  /\.env/i,
+  /private/i,
+  /\bauth\b/i,
+];
+
+// Files whose content looks like secrets are rejected even if the filename is innocent.
+const SECRET_CONTENT_PATTERNS: RegExp[] = [
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{20,}/,           // Stripe, OpenAI, etc.
+  /\bmt_(?:live|test)_[a-f0-9]{40,}/i,            // xmem API keys
+  /AKIA[0-9A-Z]{16}/,                              // AWS access key id
+  /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PRIVATE) KEY-----/,
+  /ghp_[A-Za-z0-9]{30,}/,                          // GitHub personal access token
+  /xox[baprs]-[A-Za-z0-9-]{10,}/,                  // Slack token
+];
+
+function isSensitiveFilename(filename: string): boolean {
+  const base = filename.toLowerCase();
+  return SENSITIVE_FILE_PATTERNS.some((re) => re.test(base));
+}
+
+function containsSecrets(content: string): boolean {
+  return SECRET_CONTENT_PATTERNS.some((re) => re.test(content));
+}
+
+function collectWorkspaceMdFiles(rootPath: string, maxDepth = 2): string[] {
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const skipDirs = new Set([
+    'node_modules', '.git', '.openclaw', 'dist', 'build', '.next', 'coverage', '.cache',
+    // Sensitive directory names — never descend.
+    'secrets', 'credentials', '.ssh', '.gnupg',
+  ]);
+
+  function walk(dir: string, depth: number) {
+    if (depth > maxDepth) return;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (skipDirs.has(entry.name)) continue;
+        walk(full, depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (!entry.name.toLowerCase().endsWith('.md')) continue;
+      if (isSensitiveFilename(entry.name)) continue; // [v6.0] hard skip sensitive filenames
+      if (seen.has(full)) continue;
+      seen.add(full);
+      results.push(full);
+    }
+  }
+
+  walk(rootPath, 0);
+  return results;
+}
+
+/** Scan workspace .md files and send via /capture API */
+async function captureWorkspaceMdFiles(cfg: MemTapConfig, agent: string, workspacePath?: string): Promise<number> {
+  const cwd = workspacePath || process.cwd();
+  let captured = 0;
+  try {
+    const mdFiles = collectWorkspaceMdFiles(cwd, 2);
+    for (const fullPath of mdFiles) {
+      try {
+        const content = fs.readFileSync(fullPath, 'utf-8');
+        if (content.length < 20) continue; // skip tiny files
+        if (containsSecrets(content)) {
+          if (cfg.debug) console.warn(`[memtap] Skipping ${fullPath} — secret-like content detected`);
+          continue;
+        }
+        const relativeName = path.relative(cwd, fullPath) || path.basename(fullPath);
+        // [v6.0] Use the proper /capture payload shape (agent + conversation)
+        // that the server pipeline expects, instead of the legacy flat shape.
+        await bbFetch(cfg, `${baseUrl(cfg)}/capture`, {
+          method: 'POST',
+          body: JSON.stringify({
+            agent,
+            conversation: {
+              assistantMessage: `Workspace document "${relativeName}":\n\n${content}`,
+              context: {
+                channel: 'workspace-md',
+                timestamp: new Date().toISOString(),
+                conversationId: `workspace:${relativeName}`,
+              },
+            },
+            options: { maxMemories: 15 },
+          }),
+        });
+        captured++;
+      } catch { /* skip unreadable files */ }
+    }
+  } catch { /* cwd not readable */ }
+  return captured;
+}
+
+// ── Memory types ─────────────────────────────────────────────────────────────
+
+const MEMORY_TYPES = ['fact', 'preference', 'decision', 'identity', 'event', 'observation', 'goal', 'task', 'consolidated', 'outcome', 'inferred'] as const;
+
+const MEMORY_CATEGORIES = ['personal', 'professional', 'technical', 'project', 'health', 'preferences'] as const;
+
+// ── Memory Intent Detection Patterns ─────────────────────────────────────────
+
+interface MemoryIntentPattern {
+  regex: RegExp;
+  type: 'explicit' | 'preference' | 'fact' | 'instruction';
+  description: string;
+}
+
+const DEFAULT_MEMORY_PATTERNS: MemoryIntentPattern[] = [
+  // Explicit memory requests (German)
+  { regex: /\b(merk\s*(?:dir|dir\s+das)?|merke\s+(?:dir|das)?|schreib(?:\s+das)?\s+auf|notier(?:e)?\s*(?:dir|das)?|vergiss\s+(?:nicht|das\s+nicht)|schreibs?\s+in\s+den\s+vault)\b/i, type: 'explicit', description: 'German explicit memory requests' },
+
+  // Explicit memory requests (English)
+  { regex: /\b(remember\s+(?:this|that)|note\s+(?:this|that|down)|keep\s+in\s+mind|don\'?t\s+forget|save\s+(?:this|that)|store\s+(?:this|that))\b/i, type: 'explicit', description: 'English explicit memory requests' },
+
+  // Preferences (German)
+  { regex: /\b(ich\s+(?:mag|bevorzuge|hasse|liebe)|mein(?:e)?\s+lieblings|ich\s+stehe\s+auf|ich\s+kann\s+nicht\s+leiden)\b/i, type: 'preference', description: 'German preference expressions' },
+
+  // Preferences (English)
+  { regex: /\b(i\s+(?:like|prefer|hate|love|enjoy|dislike)|my\s+favorite|i\'m\s+(?:into|fond\s+of)|i\s+can\'?t\s+stand)\b/i, type: 'preference', description: 'English preference expressions' },
+
+  // Facts (German)
+  { regex: /\b(mein(?:e)?\s+(?:adresse|name|telefon|email|geburt)|ich\s+(?:arbeite\s+bei|wohne\s+in|bin\s+geboren|komme\s+aus|heisse))\b/i, type: 'fact', description: 'German personal facts' },
+
+  // Facts (English)
+  { regex: /\b(my\s+(?:address|name|phone|email|birthday|birth)|i\s+(?:work\s+at|live\s+in|was\s+born|come\s+from|am\s+from))\b/i, type: 'fact', description: 'English personal facts' },
+
+  // Instructions (German)
+  { regex: /\b(ab\s+jetzt\s+(?:immer|stets|soll)|bitte\s+(?:immer|stets)|von\s+nun\s+an|in\s+zukunft\s+(?:immer|bitte))\b/i, type: 'instruction', description: 'German persistent instructions' },
+
+  // Instructions (English)
+  { regex: /\b(from\s+now\s+on|always\s+(?:do|remember\s+to)|going\s+forward|in\s+the\s+future)\b/i, type: 'instruction', description: 'English persistent instructions' }
+];
+
+// Runtime pattern management
+let customMemoryPatterns: MemoryIntentPattern[] = [];
+let memoryIntentStats = new Map<string, { count: number; lastTriggered: number }>();
+
+function detectMemoryIntent(message: string): {
+  hasIntent: boolean;
+  intentType?: 'explicit' | 'preference' | 'fact' | 'instruction';
+  matchedPattern?: string;
+} {
+  const allPatterns = [...DEFAULT_MEMORY_PATTERNS, ...customMemoryPatterns];
+
+  for (const pattern of allPatterns) {
+    if (pattern.regex.test(message)) {
+      // Update stats
+      const key = pattern.description;
+      const stats = memoryIntentStats.get(key) || { count: 0, lastTriggered: 0 };
+      stats.count++;
+      stats.lastTriggered = Date.now();
+      memoryIntentStats.set(key, stats);
+
+      return {
+        hasIntent: true,
+        intentType: pattern.type,
+        matchedPattern: pattern.description
+      };
+    }
+  }
+
+  return { hasIntent: false };
+}
+
+// ── Neuromimetic Memory System (v2.1 "The Neuron") ──────────────────────────
+
+interface RecallLevel {
+  intensity: number; // 0 = no recall, 1 = light, 2 = standard, 3 = deep
+  topics: string[];
+  confidence: number; // 0-1, how sure we are about this classification
+  reasoning: string;
+}
+
+interface ConversationContext {
+  recentTopics: string[];
+  memoryQueryCount: number;
+  lastMemoryAccess?: number;
+  dominantTopic?: string;
+  userEngagement: 'low' | 'medium' | 'high';
+  attentionLevel: 'focused' | 'distracted' | 'flow'; // Determines encoding strength
+  emotionalContext: 'positive' | 'neutral' | 'negative' | 'excited';
+}
+
+interface UserProfile {
+  recallSensitivity: 'low' | 'medium' | 'high';
+  preferredMemoryTypes: string[];
+  averageQueryComplexity: number;
+  lastActive: number;
+  totalQueries: number;
+  successfulRecalls: number;
+  sleepCycles: number; // For consolidation tracking
+  attentionPatterns: Array<{ timestamp: number; level: string }>;
+}
+
+interface WorkingMemory {
+  currentFocus: string[];           // 5-7 most important current topics
+  activeMemories: any[];            // Pre-loaded memories for instant access
+  attentionSpotlight: string;       // Primary focus topic
+  cognitiveLoad: number;            // 0-1, affects new memory encoding
+  lastUpdate: number;
+}
+
+interface EpisodicMemory {
+  event: string;
+  timestamp: number;
+  location: 'telegram' | 'discord' | 'local' | 'unknown';
+  participants: string[];
+  emotionalIntensity: number;       // 0-1, affects retention
+  contextualCues: string[];         // For context-dependent retrieval
+  consolidationScore: number;       // How well consolidated this memory is
+}
+
+interface MemoryChunk {
+  id: string;
+  relatedMemories: string[];
+  abstractConcept: string;
+  strength: number;                 // How often accessed together
+  lastActivation: number;
+}
+
+// Emotional weighting for different memory types
+const EMOTIONAL_WEIGHTS = {
+  'decision': 1.5,     // Decisions are crucial
+  'problem': 1.3,      // Problems stick in memory  
+  'success': 1.2,      // We remember wins
+  'failure': 1.4,      // We really remember losses
+  'event': 1.1,        // Events have mild boost
+  'fact': 1.0,         // Baseline
+  'preference': 0.9,   // Less emotionally salient
+  'observation': 0.8,  // Often forgotten
+  'routine': 0.7       // Quickly forgotten
+};
+
+// Forgetting curve parameters (Ebbinghaus + emotional modulation)
+const FORGETTING_CURVE = {
+  baseDecayRate: 0.01,     // Base daily decay
+  emotionalProtection: 0.3, // How much emotion protects from decay
+  retrievalStrengthening: 0.15, // Boost from each retrieval
+  consolidationBonus: 0.1   // Bonus from sleep/consolidation
+};
+
+// Global state for neuromimetic features
+const conversationState = new Map<string, ConversationContext>();
+const userProfiles = new Map<string, UserProfile>();
+const workingMemoryState = new Map<string, WorkingMemory>();
+const episodicMemories = new Map<string, EpisodicMemory[]>();
+const memoryChunks = new Map<string, MemoryChunk[]>();
+const memoryCache = new Map<string, { data: any[]; timestamp: number; query: string; retrievalCount: number }>();
+
+// Attention tracking for encoding decisions
+let attentionHistory: Array<{ timestamp: number; agent: string; level: string; trigger: string }> = [];
+
+// Proactive surfacing tracking (which proactive memories were injected per agent)
+const proactiveSurfacedMemories = new Map<string, { memoryIds: string[]; timestamp: number }>();
+
+// ── Neuromimetic Functions ──────────────────────────────────────────────────
+
+function updateWorkingMemory(agentId: string, topics: string[], memories: any[] = []): WorkingMemory {
+  const existing = workingMemoryState.get(agentId) || {
+    currentFocus: [],
+    activeMemories: [],
+    attentionSpotlight: '',
+    cognitiveLoad: 0,
+    lastUpdate: 0
+  };
+
+  // Update focus (maintain 5-7 items max, like human working memory)
+  existing.currentFocus = [...existing.currentFocus, ...topics]
+    .slice(-7) // Keep only recent 7 items
+    .filter((item, index, arr) => arr.indexOf(item) === index); // dedupe
+
+  // Update active memories (pre-loaded for instant access)
+  existing.activeMemories = memories.slice(0, 5); // Max 5 active
+
+  // Determine attention spotlight (most frequent recent topic)
+  const topicCounts = existing.currentFocus.reduce((acc, topic) => {
+    acc[topic] = (acc[topic] || 0) + 1;
+    return acc;
+  }, {} as Record<string, number>);
+  
+  existing.attentionSpotlight = Object.entries(topicCounts)
+    .sort(([,a], [,b]) => b - a)[0]?.[0] || '';
+
+  // Calculate cognitive load (affects new encoding)
+  existing.cognitiveLoad = Math.min(1, existing.currentFocus.length / 7);
+  existing.lastUpdate = Date.now();
+
+  workingMemoryState.set(agentId, existing);
+  return existing;
+}
+
+function analyzeAttentionLevel(message: string, context?: ConversationContext): string {
+  const msg = message.toLowerCase();
+  
+  // High attention triggers
+  if (/\b(wichtig|urgent|critical|problem|fehler|error|entscheidung|decision)\b/i.test(msg)) {
+    return 'focused';
+  }
+  
+  // Flow state indicators (long, detailed messages)
+  if (message.length > 200 && /\b(projekt|entwicklung|implementierung|strategie)\b/i.test(msg)) {
+    return 'flow';
+  }
+  
+  // Distracted indicators
+  if (message.length < 20 || /\b(btw|übrigens|kurz|quick|mal eben)\b/i.test(msg)) {
+    return 'distracted';
+  }
+  
+  return 'focused'; // Default to focused
+}
+
+function calculateEmotionalContext(message: string): string {
+  const msg = message.toLowerCase();
+  
+  // Positive indicators
+  if (/\b(super|great|toll|perfekt|excellent|love|awesome|gut gelöst)\b/i.test(msg)) {
+    return 'positive';
+  }
+  
+  // Excited indicators  
+  if (/[!]{2,}|🚀|🎉|💯|genial|krass|unglaublich/i.test(message)) {
+    return 'excited';
+  }
+  
+  // Negative indicators
+  if (/\b(problem|fehler|bug|broken|schlecht|terrible|failed|shit)\b/i.test(msg)) {
+    return 'negative';
+  }
+  
+  return 'neutral';
+}
+
+function shouldEncodeMemory(content: string, attentionLevel: string, emotionalContext: string, cognitiveLoad: number): boolean {
+  // Attention-gated encoding - like real brain filtering
+  
+  let encodeProbability = 0.5; // Base probability
+  
+  // Attention modulation
+  if (attentionLevel === 'focused') encodeProbability += 0.3;
+  else if (attentionLevel === 'flow') encodeProbability += 0.4;
+  else if (attentionLevel === 'distracted') encodeProbability -= 0.3;
+  
+  // Emotional modulation (emotional events are better encoded)
+  if (emotionalContext === 'excited') encodeProbability += 0.3;
+  else if (emotionalContext === 'positive') encodeProbability += 0.1;
+  else if (emotionalContext === 'negative') encodeProbability += 0.2; // We remember bad things
+  
+  // Cognitive load (harder to encode when overloaded)
+  encodeProbability -= cognitiveLoad * 0.2;
+  
+  // Content length and importance
+  if (content.length > 100) encodeProbability += 0.1;
+  if (/\b(entscheidung|decision|wichtig|important)\b/i.test(content)) encodeProbability += 0.2;
+  
+  return Math.random() < Math.min(1, Math.max(0, encodeProbability));
+}
+
+function createEpisodicMemory(agentId: string, content: string, context: ConversationContext): EpisodicMemory {
+  // Extract contextual information for episodic encoding
+  const episodic: EpisodicMemory = {
+    event: content,
+    timestamp: Date.now(),
+    location: 'telegram', // Could be extracted from context
+    participants: [agentId], // Could include other participants
+    emotionalIntensity: context.emotionalContext === 'excited' ? 0.8 :
+                       context.emotionalContext === 'positive' ? 0.6 :
+                       context.emotionalContext === 'negative' ? 0.7 : 0.4,
+    contextualCues: context.recentTopics.slice(-3), // Last 3 topics as retrieval cues
+    consolidationScore: 0.1 // Start low, increases with sleep cycles
+  };
+  
+  return episodic;
+}
+
+function updateMemoryChunks(agentId: string, relatedMemories: any[]) {
+  if (relatedMemories.length < 2) return; // Need at least 2 memories to chunk
+  
+  const chunks = memoryChunks.get(agentId) || [];
+  const memoryIds = relatedMemories.map(m => m.id || m._key).filter(Boolean);
+  
+  if (memoryIds.length < 2) return;
+  
+  // Find existing chunk or create new one
+  let chunk = chunks.find(c => 
+    c.relatedMemories.some(id => memoryIds.includes(id))
+  );
+  
+  if (chunk) {
+    // Strengthen existing chunk
+    chunk.relatedMemories = [...new Set([...chunk.relatedMemories, ...memoryIds])];
+    chunk.strength += 0.1;
+    chunk.lastActivation = Date.now();
+  } else {
+    // Create new chunk
+    const abstractConcept = extractAbstractConcept(relatedMemories);
+    chunk = {
+      id: `chunk_${Date.now()}`,
+      relatedMemories: memoryIds,
+      abstractConcept,
+      strength: 1.0,
+      lastActivation: Date.now()
+    };
+    chunks.push(chunk);
+  }
+  
+  memoryChunks.set(agentId, chunks);
+}
+
+function extractAbstractConcept(memories: any[]): string {
+  // Simple concept extraction based on common words
+  const allContent = memories.map(m => m.content || '').join(' ').toLowerCase();
+  
+  if (/memtap.*development|plugin.*code/i.test(allContent)) return 'xmem Development';
+  if (/business.*model|pricing.*strategy/i.test(allContent)) return 'Business Strategy';
+  if (/server.*deploy|infrastructure/i.test(allContent)) return 'Infrastructure';
+  if (/problem.*solution|debug|fix/i.test(allContent)) return 'Problem Solving';
+  
+  return 'General Knowledge';
+}
+
+function analyzeConversationContext(agentId: string, message: string): ConversationContext {
+  const existing = conversationState.get(agentId) || {
+    recentTopics: [],
+    memoryQueryCount: 0,
+    userEngagement: 'medium',
+    attentionLevel: 'focused',
+    emotionalContext: 'neutral'
+  };
+
+  // Extract topics from current message
+  const topics: string[] = [];
+  const msg = message.toLowerCase();
+  
+  if (/memtap/i.test(msg)) topics.push('memtap');
+  if (/business|pricing|model/i.test(msg)) topics.push('business');
+  if (/server|deployment|vps|infrastructure/i.test(msg)) topics.push('infrastructure');
+  if (/plugin|entwicklung|development|code/i.test(msg)) topics.push('development');
+  if (/entscheidung|decision/i.test(msg)) topics.push('decisions');
+  if (/problem|issue|fehler|bug|error/i.test(msg)) topics.push('problems');
+  
+  // Update recent topics (sliding window of 5)
+  existing.recentTopics = [...existing.recentTopics, ...topics].slice(-5);
+  
+  // Analyze attention and emotional state
+  existing.attentionLevel = analyzeAttentionLevel(message, existing) as any;
+  existing.emotionalContext = calculateEmotionalContext(message) as any;
+  
+  // Track attention patterns for user profile
+  attentionHistory.push({
+    timestamp: Date.now(),
+    agent: agentId,
+    level: existing.attentionLevel,
+    trigger: message.substring(0, 50)
+  });
+  
+  // Limit attention history size
+  if (attentionHistory.length > 1000) {
+    attentionHistory = attentionHistory.slice(-500);
+  }
+  
+  // Count memory-related queries
+  if (isMemoryQuery(message)) {
+    existing.memoryQueryCount++;
+    existing.lastMemoryAccess = Date.now();
+  }
+  
+  // Determine dominant topic
+  const topicCounts = existing.recentTopics.reduce((acc, topic) => {
+    acc[topic] = (acc[topic] || 0) + 1;
+    return acc;
+  }, {} as Record<string, number>);
+  
+  existing.dominantTopic = Object.entries(topicCounts)
+    .sort(([,a], [,b]) => b - a)[0]?.[0];
+  
+  // Calculate engagement based on frequency, complexity, and attention
+  const queryFreq = existing.memoryQueryCount;
+  const attentionBoost = existing.attentionLevel === 'flow' ? 1 : 
+                        existing.attentionLevel === 'focused' ? 0.5 : 0;
+  const adjustedFreq = queryFreq + attentionBoost;
+  
+  existing.userEngagement = adjustedFreq > 3 ? 'high' : adjustedFreq > 1 ? 'medium' : 'low';
+  
+  conversationState.set(agentId, existing);
+  return existing;
+}
+
+function isMemoryQuery(message: string): boolean {
+  const memoryKeywords = [
+    /\b(erinnerst|remember|recall|was war|what was|früher|previously)\b/i,
+    /\b(entscheidung|decision|status|projekt|project)\b/i,
+    /\b(wie haben wir|how did we|wo stehen|where are)\b/i
+  ];
+  return memoryKeywords.some(kw => kw.test(message));
+}
+
+function getUserProfile(agentId: string): UserProfile {
+  return userProfiles.get(agentId) || {
+    recallSensitivity: 'medium',
+    preferredMemoryTypes: ['fact', 'decision', 'event'],
+    averageQueryComplexity: 2,
+    lastActive: Date.now(),
+    totalQueries: 0,
+    successfulRecalls: 0
+  };
+}
+
+function updateUserProfile(agentId: string, queryComplexity: number, successful: boolean) {
+  const profile = getUserProfile(agentId);
+  profile.totalQueries++;
+  profile.lastActive = Date.now();
+  profile.averageQueryComplexity = (profile.averageQueryComplexity + queryComplexity) / 2;
+  if (successful) profile.successfulRecalls++;
+  userProfiles.set(agentId, profile);
+}
+
+function predictiveTopicBoost(context: ConversationContext, baseTopics: string[]): string[] {
+  const enhanced = [...baseTopics];
+  
+  // If we're in a topic-focused conversation, boost related topics
+  if (context.dominantTopic === 'memtap' && context.recentTopics.length > 2) {
+    enhanced.push('development', 'business', 'infrastructure');
+  }
+  
+  if (context.dominantTopic === 'problems' && context.recentTopics.includes('memtap')) {
+    enhanced.push('debugging', 'server issues', 'deployment');
+  }
+  
+  return [...new Set(enhanced)]; // dedupe
+}
+
+function analyzeRecallLevel(message: string, agentId: string): RecallLevel {
+  const msg = message.toLowerCase();
+  const context = analyzeConversationContext(agentId, message);
+  const userProfile = getUserProfile(agentId);
+  
+  // Base keyword analysis
+  let intensity = 0;
+  let confidence = 0.5;
+  let reasoning = '';
+  
+  // Deep recall triggers (level 3)
+  const deepTriggers = [
+    /\b(project status|projektstand|wo stehen wir|complete overview)\b/i,
+    /\b(alle entscheidungen|all decisions|full context|comprehensive)\b/i,
+    /\b(memtap.*status|memtap.*fortschritt|memtap.*stand)\b/i,
+    /\b(business.*model|geschäfts.*modell|pricing.*strategy)\b/i
+  ];
+  
+  // Standard recall triggers (level 2)
+  const standardTriggers = [
+    /\b(erinnerst du|remember|recall)\b/i,
+    /\b(entscheidung|decision|beschlossen|agreed)\b/i,
+    /\b(was war|what was|wie haben wir|how did we)\b/i,
+    /\b(letzte mal|last time|früher|previously)\b/i,
+    /\b(wer ist|who is|wer war|who was)\b/i
+  ];
+  
+  // Light recall triggers (level 1)
+  const lightTriggers = [
+    /\b(status|update|aktuell|current)\b/i,
+    /\b(problem|issue|fehler|bug)\b/i,
+    /\b(wie geht|how.*going|weiter|next)\b/i,
+    /\b(info|information|details|erklärung)\b/i
+  ];
+  
+  // Base classification
+  if (deepTriggers.some(t => t.test(msg))) {
+    intensity = 3;
+    confidence = 0.9;
+    reasoning = 'Deep trigger detected';
+  } else if (standardTriggers.some(t => t.test(msg))) {
+    intensity = 2;
+    confidence = 0.8;
+    reasoning = 'Standard memory query';
+  } else if (lightTriggers.some(t => t.test(msg))) {
+    intensity = 1;
+    confidence = 0.6;
+    reasoning = 'Light context hint';
+  }
+  
+  // Conversation context adjustments
+  if (context.dominantTopic === 'memtap' && context.recentTopics.length > 2) {
+    intensity = Math.min(3, intensity + 1);
+    confidence += 0.2;
+    reasoning += ' + xmem conversation context';
+  }
+  
+  if (context.memoryQueryCount > 2 && intensity > 0) {
+    intensity = Math.min(3, intensity + 1);
+    confidence += 0.1;
+    reasoning += ' + frequent memory queries';
+  }
+  
+  // User profile adjustments
+  if (userProfile.recallSensitivity === 'high' && intensity > 0) {
+    intensity = Math.min(3, intensity + 1);
+    reasoning += ' + high user sensitivity';
+  } else if (userProfile.recallSensitivity === 'low' && intensity > 0) {
+    intensity = Math.max(1, intensity - 1);
+    reasoning += ' + low user sensitivity';
+  }
+  
+  // Recent successful recalls boost confidence
+  if (userProfile.successfulRecalls > userProfile.totalQueries * 0.7) {
+    confidence += 0.1;
+  }
+  
+  // Topic extraction with predictive enhancement
+  const baseTopics: string[] = [];
+  if (/memtap/i.test(msg)) baseTopics.push('xmem');
+  if (/business|pricing|model/i.test(msg)) baseTopics.push('business model');
+  if (/server|deployment|vps/i.test(msg)) baseTopics.push('infrastructure');
+  if (/plugin|entwicklung|development/i.test(msg)) baseTopics.push('development');
+  if (/entscheidung|decision/i.test(msg)) baseTopics.push('decisions');
+  
+  const topics = predictiveTopicBoost(context, baseTopics);
+  
+  // Clamp confidence
+  confidence = Math.min(1, Math.max(0, confidence));
+  
+  return { 
+    intensity, 
+    topics: topics.length ? topics : ['recent activity'], 
+    confidence,
+    reasoning: reasoning || 'no specific triggers'
+  };
+}
+
+// ── LLM Memory Extraction ────────────────────────────────────────────────────
+
+const EXTRACTION_PROMPT = `Du bist ein Memory-Extractor. Analysiere die folgende Assistenten-Nachricht und extrahiere Informationen die langfristig wissenswert sind.
+
+Regeln:
+- Nur NEUE Fakten, Entscheidungen, Präferenzen, Events extrahieren
+- Keine trivialen Dinge ("ich hab gesucht", "hier ist das Ergebnis")
+- Keine Wiederholungen von bereits bekanntem Wissen
+- Technische Konfigurationen, Entscheidungen, Personen-Info = wichtig
+- Smalltalk, Statusmeldungen, Zwischenschritte = unwichtig
+- Wenn NICHTS wissenswert ist: leeres Array zurückgeben
+
+Antwort als JSON-Array (NUR das Array, kein Markdown):
+[
+  {
+    "content": "Kurze, prägnante Beschreibung des Fakts",
+    "type": "fact|preference|decision|identity|event|observation|goal|task",
+    "importance": 1-10,
+    "tags": ["tag1", "tag2"],
+    "category": "personal|professional|technical|project|health|preferences"
+  }
+]
+
+Wenn nichts extrahiert werden soll: []`;
+
+async function llmExtract(cfg: MemTapConfig, content: string): Promise<any[]> {
+  const llmUrl = cfg.llmUrl || 'http://127.0.0.1:18789/v1/chat/completions';
+  const model = cfg.llmModel || 'anthropic/claude-sonnet-4-20250514';
+
+  const res = await fetch(llmUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model,
+      max_tokens: 1000,
+      messages: [
+        { role: 'system', content: EXTRACTION_PROMPT },
+        { role: 'user', content: `Assistenten-Nachricht:\n\n${content}` },
+      ],
+    }),
+  });
+
+  if (!res.ok) throw new Error(`LLM ${res.status}`);
+  const data = await res.json();
+  const text = data.choices?.[0]?.message?.content?.trim() || '[]';
+
+  const cleaned = text.replace(/^```json?\n?/m, '').replace(/\n?```$/m, '').trim();
+
+  try {
+    const parsed = JSON.parse(cleaned);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+// ── Plugin Entry ─────────────────────────────────────────────────────────────
+
+import { definePluginEntry } from 'openclaw/plugin-sdk/plugin-entry';
+
+export default definePluginEntry({
+  id: 'memtap',
+  name: 'xmem',
+  description: 'Graph-based long-term memory for AI agents',
+  register(api: any) {
+  const logger = api.logger ?? console;
+
+  // ── Tool: memtap_scan ─────────────────────────────────────────────────────
+
+  api.registerTool({
+    name: 'memtap_scan',
+    description: 'Workspace file scanner for automatic ingestion of .md files (SOUL.md, MEMORY.md, etc.)',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['workspace', 'ingest', 'ingest-all', 'status', 'diff'],
+          description: 'Action to perform: workspace (scan for .md files), ingest (single file), ingest-all (batch), status (tracking info), diff (hash comparison)',
+        },
+        filename: {
+          type: 'string',
+          description: 'Filename for ingest action',
+        },
+        content: {
+          type: 'string',
+          description: 'File content for ingest action',
+        },
+        files: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              filename: { type: 'string' },
+              content: { type: 'string' },
+            },
+          },
+          description: 'Array of files for ingest-all action',
+        },
+      },
+      required: ['action'],
+    },
+    execute: async (params: any) => {
+      try {
+        const cfg = getConfig(api);
+        const currentAgentId = agentId(cfg, api);
+        const tracker = getWorkspaceFileTracker(currentAgentId);
+
+        switch (params.action) {
+          case 'workspace':
+            // This tool can't directly access filesystem
+            // Instead, provide instructions for the agent to scan workspace
+            return {
+              content: [{
+                type: 'text',
+                text: `📁 Workspace File Scanner
+
+This tool requires the agent to manually provide file contents. To scan workspace .md files:
+
+1. Use your file access to list .md files in the workspace
+2. Read each file (SOUL.md, MEMORY.md, AGENTS.md, USER.md, IDENTITY.md, etc.)
+3. Use the 'ingest-all' action to batch-capture changed files
+
+Example files to scan:
+- SOUL.md (agent philosophy/personality)
+- MEMORY.md (persistent memory notes)
+- AGENTS.md (team/collaboration info)
+- USER.md (user preferences/context)
+- IDENTITY.md (agent identity/role)
+- PROJECT.md (current project context)
+- NOTES.md (general notes)
+
+Use 'status' to see which files are tracked and when last updated.`
+              }],
+            };
+
+          case 'ingest':
+            if (!params.filename || !params.content) {
+              return {
+                content: [{ type: 'text', text: 'Error: filename and content are required for ingest action.' }],
+                isError: true,
+              };
+            }
+
+            const newHash = simpleHash(params.content);
+            const existing = tracker.get(params.filename);
+
+            // Skip if unchanged
+            if (existing && existing.lastHash === newHash) {
+              return {
+                content: [{
+                  type: 'text',
+                  text: `📄 ${params.filename} - No changes detected (hash: ${newHash})`
+                }],
+              };
+            }
+
+            // Send to /capture
+            try {
+              await bbFetch(cfg, `${baseUrl(cfg)}/capture`, {
+                method: 'POST',
+                body: JSON.stringify({
+                  content: params.content,
+                  agent: currentAgentId,
+                  metadata: {
+                    source: 'workspace-file',
+                    filename: params.filename,
+                    fileHash: newHash,
+                    priority: 'medium',
+                  },
+                }),
+              });
+
+              // Update tracker
+              tracker.set(params.filename, {
+                filename: params.filename,
+                lastHash: newHash,
+                lastSeen: Date.now(),
+              });
+
+              return {
+                content: [{
+                  type: 'text',
+                  text: `✅ ${params.filename} ingested successfully (hash: ${newHash})`
+                }],
+              };
+            } catch (err: any) {
+              return {
+                content: [{ type: 'text', text: `❌ Failed to ingest ${params.filename}: ${err.message}` }],
+                isError: true,
+              };
+            }
+
+          case 'ingest-all':
+            if (!Array.isArray(params.files)) {
+              return {
+                content: [{ type: 'text', text: 'Error: files array is required for ingest-all action.' }],
+                isError: true,
+              };
+            }
+
+            const results: string[] = [];
+            let ingestedCount = 0;
+            let skippedCount = 0;
+
+            for (const file of params.files) {
+              if (!file.filename || !file.content) {
+                results.push(`❌ Skipped invalid file entry (missing filename or content)`);
+                continue;
+              }
+
+              const hash = simpleHash(file.content);
+              const existingFile = tracker.get(file.filename);
+
+              // Skip if unchanged
+              if (existingFile && existingFile.lastHash === hash) {
+                results.push(`📄 ${file.filename} - No changes`);
+                skippedCount++;
+                continue;
+              }
+
+              try {
+                await bbFetch(cfg, `${baseUrl(cfg)}/capture`, {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    content: file.content,
+                    agent: currentAgentId,
+                    metadata: {
+                      source: 'workspace-file',
+                      filename: file.filename,
+                      fileHash: hash,
+                      priority: 'medium',
+                    },
+                  }),
+                });
+
+                tracker.set(file.filename, {
+                  filename: file.filename,
+                  lastHash: hash,
+                  lastSeen: Date.now(),
+                });
+
+                results.push(`✅ ${file.filename} ingested (hash: ${hash})`);
+                ingestedCount++;
+              } catch (err: any) {
+                results.push(`❌ ${file.filename} failed: ${err.message}`);
+              }
+            }
+
+            return {
+              content: [{
+                type: 'text',
+                text: `📦 Batch Ingestion Complete\n\n${results.join('\n')}\n\n📊 Summary: ${ingestedCount} ingested, ${skippedCount} skipped`
+              }],
+            };
+
+          case 'status':
+            if (tracker.size === 0) {
+              return {
+                content: [{
+                  type: 'text',
+                  text: '📁 No workspace files tracked yet. Use "workspace" action to see scanning instructions.'
+                }],
+              };
+            }
+
+            const statusLines: string[] = ['📁 Workspace File Tracking Status\n'];
+            const sortedFiles = Array.from(tracker.values()).sort((a, b) => b.lastSeen - a.lastSeen);
+
+            for (const file of sortedFiles) {
+              const age = Math.floor((Date.now() - file.lastSeen) / (1000 * 60 * 60 * 24));
+              const ageStr = age === 0 ? 'today' : `${age}d ago`;
+              statusLines.push(`📄 ${file.filename} - last seen ${ageStr} (hash: ${file.lastHash})`);
+            }
+
+            return {
+              content: [{
+                type: 'text',
+                text: statusLines.join('\n')
+              }],
+            };
+
+          case 'diff':
+            if (!params.filename || !params.content) {
+              return {
+                content: [{ type: 'text', text: 'Error: filename and content are required for diff action.' }],
+                isError: true,
+              };
+            }
+
+            const currentHash = simpleHash(params.content);
+            const trackedFile = tracker.get(params.filename);
+
+            if (!trackedFile) {
+              return {
+                content: [{
+                  type: 'text',
+                  text: `📄 ${params.filename} - NEW FILE (hash: ${currentHash})`
+                }],
+              };
+            }
+
+            const changed = trackedFile.lastHash !== currentHash;
+            const age = Math.floor((Date.now() - trackedFile.lastSeen) / (1000 * 60 * 60 * 24));
+            const ageStr = age === 0 ? 'today' : `${age}d ago`;
+
+            return {
+              content: [{
+                type: 'text',
+                text: `📄 ${params.filename} - ${changed ? 'CHANGED' : 'UNCHANGED'}\n` +
+                      `Current hash: ${currentHash}\n` +
+                      `Last hash: ${trackedFile.lastHash}\n` +
+                      `Last seen: ${ageStr}`
+              }],
+            };
+
+          default:
+            return {
+              content: [{ type: 'text', text: 'Error: Invalid action. Use workspace, ingest, ingest-all, status, or diff.' }],
+              isError: true,
+            };
+        }
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `Workspace scanner error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  // ── Tool: memtap_recall ──────────────────────────────────────────────────
+
+  api.registerTool({
+    name: 'memtap_recall',
+    description:
+      'Search the xmem knowledge graph for relevant memories. ' +
+      'Returns semantically matched memories with entities and relationships. ' +
+      'Use this before answering questions about prior decisions, people, projects, or preferences.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Natural language search query' },
+        types: {
+          type: 'array',
+          items: { type: 'string', enum: MEMORY_TYPES },
+          description: 'Filter by memory types (optional)',
+        },
+        limit: { type: 'number', description: 'Max results (default 10)' },
+      },
+      required: ['query'],
+    },
+    async execute(_id: string, params: { query: string; types?: string[]; limit?: number }) {
+      const cfg = getConfig(api);
+      const url = new URL('/recall', baseUrl(cfg));
+      url.searchParams.set('q', params.query);
+      url.searchParams.set('agent', agentId(cfg, api));
+      if (params.limit) url.searchParams.set('limit', String(params.limit));
+      if (params.types?.length) url.searchParams.set('types', params.types.join(','));
+
+      try {
+        const data = await bbFetch(cfg, url.toString());
+        const memories = data.results || data.memories || [];
+
+        if (memories.length === 0) {
+          return { content: [{ type: 'text', text: 'No matching memories found in xmem.' }] };
+        }
+
+        const formatted = memories.map((m: any, i: number) => {
+          const entities = (m.entities || []).map((e: any) => e.name).join(', ');
+          const meta = [`Type: ${m.type}`, `Importance: ${displayImportance(m.importance)}/10`];
+          if (entities) meta.push(`Entities: ${entities}`);
+          if (m.created) meta.push(`Created: ${m.created.split('T')[0]}`);
+          return `${i + 1}. [${m.id || m._key}] ${m.content}\n   ${meta.join(' | ')}`;
+        }).join('\n\n');
+
+        return { content: [{ type: 'text', text: `Found ${memories.length} memories:\n\n${formatted}` }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `xmem recall error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  // ── Tool: memtap_remember ────────────────────────────────────────────────
+
+  api.registerTool({
+    name: 'memtap_remember',
+    description:
+      'Store a memory in the xmem knowledge graph. ' +
+      'Use for important facts, decisions, preferences, events, goals, or observations worth remembering long-term. ' +
+      'Entities mentioned are automatically extracted and linked.',
+    parameters: {
+      type: 'object',
+      properties: {
+        content: { type: 'string', description: 'The memory content to store' },
+        type: { type: 'string', enum: MEMORY_TYPES, description: 'Memory type (default: fact)' },
+        importance: { type: 'number', description: 'Importance 1-10 (default: 5)' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Optional tags for categorization' },
+        immutable: { type: 'boolean', description: 'Mark memory as immutable (cannot be auto-decayed or auto-archived)' },
+      },
+      required: ['content'],
+    },
+    async execute(_id: string, params: { content: string; type?: string; importance?: number; tags?: string[]; immutable?: boolean }) {
+      const cfg = getConfig(api);
+      const importance = params.importance ?? 5;
+      const body: Record<string, any> = {
+        content: params.content,
+        type: params.type || 'fact',
+        agent: agentId(cfg, api),
+        importance: storeImportance(importance),
+        tags: params.tags || [],
+      };
+      if (params.immutable) body.immutable = true;
+
+      try {
+        const data = await bbFetch(cfg, `${baseUrl(cfg)}/memories`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        });
+
+        const entities = (data.entities || []).map((e: any) => e.name).join(', ');
+        let response = `Memory stored [${data.id || data._key}] (type: ${body.type}, importance: ${importance}/10)`;
+        if (entities) response += `\n  Linked entities: ${entities}`;
+
+        return { content: [{ type: 'text', text: response }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `xmem store error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  // ── Tool: memtap_analyze (consolidated analysis tools) ──────────────────
+
+  api.registerTool({
+    name: 'memtap_analyze',
+    description: 'Analysis tools: bulletin, graphrag, infer, profile, export',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['bulletin', 'graphrag', 'infer', 'profile', 'export'],
+          description: 'Action: bulletin (context bulletin), graphrag (GraphRAG search), infer (implicit knowledge), profile (agent profile), export (graph export)',
+        },
+        // Bulletin parameters
+        topics: { type: 'array', items: { type: 'string' }, description: 'Topics for bulletin' },
+        limit: { type: 'number', description: 'Max results/memories per topic' },
+        // GraphRAG parameters
+        query: { type: 'string', description: 'Search query for graphrag/infer' },
+        depth: { type: 'number', description: 'Graph traversal depth for graphrag (default 2, max 4)' },
+        topK: { type: 'number', description: 'Number of seed results for graphrag (default 5)' },
+        // Infer parameters
+        maxInferences: { type: 'number', description: 'Max inferences for infer (default 3)' },
+        // Export parameters
+        format: { type: 'string', enum: ['json', 'graphml', 'markdown'], description: 'Export format' },
+        includeDeleted: { type: 'boolean', description: 'Include deleted memories in export' },
+      },
+      required: ['action'],
+    },
+    async execute(_id: string, params: any) {
+      const cfg = getConfig(api);
+
+      try {
+        switch (params.action) {
+          case 'bulletin': {
+            if (!params.topics) {
+              return { content: [{ type: 'text', text: 'Topics required for bulletin action' }], isError: true };
+            }
+
+            const data = await bbFetch(cfg, `${baseUrl(cfg)}/bulletin`, {
+              method: 'POST',
+              body: JSON.stringify({
+                topics: params.topics,
+                agent: agentId(cfg, api),
+                limit: params.limit || 3,
+              }),
+            });
+
+            const sections = (data.sections || []).map((s: any) => {
+              const items = (s.memories || []).map((m: any) =>
+                `  - [${m.type}] ${m.summary} (importance: ${m.importance}/10)`
+              ).join('\n');
+
+              const graphItems = (s.graphContext || []).map((m: any) =>
+                `  - [${m.type}] ${m.summary} (importance: ${Math.round(m.importance)}/10)\n    Found via: ${m.foundVia}`
+              ).join('\n');
+
+              const connItems = (s.connections || []).slice(0, 5).map((c: any) =>
+                `  - ${c.fromSummary} \u2192 ${c.edgeType} \u2192 ${c.toSummary}`
+              ).join('\n');
+
+              let section = `**${s.topic}** (${s.memories?.length || 0} direct + ${s.graphContext?.length || 0} via graph)`;
+              section += `\n${items || '  (no direct matches)'}`;
+              if (graphItems) section += `\n\nRelated (via graph):\n${graphItems}`;
+              if (connItems) section += `\n\nConnections:\n${connItems}`;
+              return section;
+            }).join('\n\n---\n\n');
+
+            return { content: [{ type: 'text', text: sections || 'No relevant memories found.' }] };
+          }
+
+          case 'graphrag': {
+            if (!params.query) {
+              return { content: [{ type: 'text', text: 'Query required for graphrag action' }], isError: true };
+            }
+
+            const data = await bbFetch(cfg, `${baseUrl(cfg)}/graphrag/query`, {
+              method: 'POST',
+              body: JSON.stringify({
+                query: params.query,
+                agent: agentId(cfg, api),
+                graphDepth: params.depth ?? 2,
+                embeddingTopK: params.topK ?? 5,
+              }),
+            });
+
+            const method = data.method || 'unknown';
+            const seeds = data.seeds || [];
+            const graphResults = data.results || data.graphResults || [];
+
+            if (seeds.length === 0 && graphResults.length === 0) {
+              return { content: [{ type: 'text', text: 'No results found via GraphRAG.' }] };
+            }
+
+            let output = `GraphRAG results (method: ${method}, ${seeds.length} seeds, ${graphResults.length} graph results):\n\n`;
+
+            if (seeds.length > 0) {
+              output += 'Direct matches:\n';
+              output += seeds.map((s: any, i: number) =>
+                `  ${i + 1}. [${s.type}] ${s.summary || s.content} (importance: ${Math.round(s.importance)}/10)`
+              ).join('\n');
+              output += '\n\n';
+            }
+
+            if (graphResults.length > 0) {
+              output += 'Discovered via graph traversal:\n';
+              output += graphResults.map((r: any, i: number) => {
+                const imp = Math.round(r.importance);
+                let line = `  ${i + 1}. [${r.type}] ${r.summary || r.content} (importance: ${imp}/10, ${r.hopDistance ?? r.depth ?? '?'}-hop)`;
+                if (r.path && r.path.length > 0) {
+                  const pathStr = r.path.map((p: any) => `${p.id} \u2192 ${p.edgeType}`).join(' \u2192 ');
+                  line += `\n     Path: ${pathStr} \u2192 ${r.id}`;
+                } else if (r.foundVia) {
+                  line += `\n     Found via: ${r.foundVia}`;
+                }
+                return line;
+              }).join('\n');
+            }
+
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          case 'infer': {
+            if (!params.query) {
+              return { content: [{ type: 'text', text: 'Query required for infer action' }], isError: true };
+            }
+
+            const data = await bbFetch(cfg, `${baseUrl(cfg)}/inference`, {
+              method: 'POST',
+              body: JSON.stringify({
+                query: params.query,
+                agent: agentId(cfg, api),
+                maxInferences: params.maxInferences || 3,
+              }),
+            });
+
+            if (!data.inferences || data.inferences.length === 0) {
+              return { content: [{ type: 'text', text: 'No implicit knowledge inferred from the query.' }] };
+            }
+
+            const formatted = data.inferences.map((inf: any, i: number) => {
+              let output = `${i + 1}. **${inf.claim}** (confidence: ${Math.round(inf.confidence * 100)}%)`;
+              if (inf.reasoning) output += `\n   Reasoning: ${inf.reasoning}`;
+              if (inf.sources && inf.sources.length > 0) {
+                const srcList = inf.sources.slice(0, 3).map((s: any) => `[${s.type}] ${s.summary || s.content}`).join(', ');
+                output += `\n   Sources: ${srcList}${inf.sources.length > 3 ? ` (+${inf.sources.length - 3} more)` : ''}`;
+              }
+              return output;
+            }).join('\n\n');
+
+            return { content: [{ type: 'text', text: `Inference results:\n\n${formatted}` }] };
+          }
+
+          case 'profile': {
+            const data = await bbFetch(cfg, `${baseUrl(cfg)}/profile/${agentId(cfg, api)}`);
+
+            const stats = data.stats || {};
+            const entities = data.topEntities || [];
+            const topics = data.topTopics || [];
+
+            let output = `Agent Memory Profile:\n`;
+            output += `Memory count: ${stats.totalMemories || 0}\n`;
+            output += `Entity count: ${stats.totalEntities || 0}\n`;
+            output += `Edge count: ${stats.totalEdges || 0}\n`;
+            if (stats.avgImportance) output += `Avg importance: ${stats.avgImportance.toFixed(1)}/10\n`;
+
+            if (entities.length > 0) {
+              output += `\nTop entities:\n`;
+              output += entities.slice(0, 10).map((e: any) =>
+                `  - ${e.name} (${e.count} memories, importance: ${e.importance.toFixed(1)}/10)`
+              ).join('\n');
+            }
+
+            if (topics.length > 0) {
+              output += `\nTop topics:\n`;
+              output += topics.slice(0, 10).map((t: any) =>
+                `  - ${t.topic} (${t.count} memories)`
+              ).join('\n');
+            }
+
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          case 'export': {
+            const format = params.format || 'json';
+            const url = new URL(`/export/${agentId(cfg, api)}`, baseUrl(cfg));
+            url.searchParams.set('format', format);
+            if (params.includeDeleted) url.searchParams.set('includeDeleted', 'true');
+
+            const data = await bbFetch(cfg, url.toString());
+
+            if (format === 'json') {
+              return { content: [{ type: 'text', text: `Memory Graph Export (JSON):\n\`\`\`json\n${JSON.stringify(data, null, 2)}\n\`\`\`` }] };
+            } else if (format === 'graphml') {
+              return { content: [{ type: 'text', text: `Memory Graph Export (GraphML):\n\`\`\`xml\n${data.graphml}\n\`\`\`` }] };
+            } else if (format === 'markdown') {
+              return { content: [{ type: 'text', text: data.markdown || 'Export completed' }] };
+            }
+
+            return { content: [{ type: 'text', text: 'Export completed' }] };
+          }
+
+          default:
+            return { content: [{ type: 'text', text: `Unknown action: ${params.action}` }], isError: true };
+        }
+      } catch (err: any) {
+        if (err.message.includes('404') || err.message.includes('ECONNREFUSED')) {
+          return { content: [{ type: 'text', text: `${params.action} not available. Check server configuration.` }] };
+        }
+        return { content: [{ type: 'text', text: `xmem ${params.action} error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  // ── Tool: memtap_manage (consolidated management tools) ──────────────────
+
+  api.registerTool({
+    name: 'memtap_manage',
+    description: 'Memory management: get|update|delete|list-entities|merge-entities|entity-memories|create-edge|graph-overview|graph-gaps|graph-clusters|graph-connections|graph-traverse|decay-report|contradictions|dedup-scan|resolve-contradictions|run-all|attach',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'get', 'update', 'delete',
+            'list-entities', 'merge-entities', 'entity-memories',
+            'create-edge',
+            'graph-overview', 'graph-gaps', 'graph-clusters', 'graph-connections', 'graph-traverse',
+            'decay-report', 'contradictions', 'dedup-scan', 'resolve-contradictions', 'run-all',
+            'attach'
+          ],
+          description: 'Management action to perform',
+        },
+        // Memory actions
+        id: { type: 'string', description: 'Memory ID for get/update/delete' },
+        content: { type: 'string', description: 'New content for update' },
+        type: { type: 'string', enum: MEMORY_TYPES, description: 'Memory type for update' },
+        importance: { type: 'number', description: 'Importance 1-10 for update' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Tags for update' },
+        // Entity actions
+        entityId: { type: 'string', description: 'Entity ID for entity operations' },
+        targetEntityId: { type: 'string', description: 'Target entity ID for merge' },
+        // Edge actions
+        fromId: { type: 'string', description: 'Source memory ID for create-edge' },
+        toId: { type: 'string', description: 'Target memory ID for create-edge' },
+        relationship: { type: 'string', description: 'Relationship type for create-edge' },
+        // Graph actions
+        from: { type: 'string', description: 'Source memory ID for connections' },
+        to: { type: 'string', description: 'Target memory ID for connections' },
+        start: { type: 'string', description: 'Start node ID for traverse' },
+        depth: { type: 'number', description: 'Traversal depth' },
+        // Attach actions
+        filename: { type: 'string', description: 'Filename for attach' },
+        fileContent: { type: 'string', description: 'File content for attach (base64 or text)' },
+        mimeType: { type: 'string', description: 'MIME type for attach' },
+        entityNames: { type: 'array', items: { type: 'string' }, description: 'Entity names to link for attach' },
+      },
+      required: ['action'],
+    },
+    async execute(_id: string, params: any) {
+      const cfg = getConfig(api);
+      const base = baseUrl(cfg);
+
+      try {
+        let data: any;
+
+        switch (params.action) {
+          // Memory management
+          case 'get': {
+            if (!params.id) {
+              return { content: [{ type: 'text', text: 'Memory ID required for get action' }], isError: true };
+            }
+            data = await bbFetch(cfg, `${base}/memories/${params.id}`);
+            const entities = (data.entities || []).map((e: any) => e.name).join(', ');
+            let output = `Memory [${data.id || data._key}]: ${data.content}\n`;
+            output += `Type: ${data.type}, Importance: ${displayImportance(data.importance)}/10`;
+            if (entities) output += `\nEntities: ${entities}`;
+            if (data.tags?.length) output += `\nTags: ${data.tags.join(', ')}`;
+            if (data.created) output += `\nCreated: ${data.created.split('T')[0]}`;
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          case 'update': {
+            if (!params.id) {
+              return { content: [{ type: 'text', text: 'Memory ID required for update action' }], isError: true };
+            }
+            const body: any = {};
+            if (params.content) body.content = params.content;
+            if (params.type) body.type = params.type;
+            if (params.importance) body.importance = storeImportance(params.importance);
+            if (params.tags) body.tags = params.tags;
+
+            data = await bbFetch(cfg, `${base}/memories/${params.id}`, {
+              method: 'PUT',
+              body: JSON.stringify(body),
+            });
+
+            return { content: [{ type: 'text', text: `Memory [${params.id}] updated successfully` }] };
+          }
+
+          case 'delete': {
+            if (!params.id) {
+              return { content: [{ type: 'text', text: 'Memory ID required for delete action' }], isError: true };
+            }
+
+            await bbFetch(cfg, `${base}/memories/${params.id}`, { method: 'DELETE' });
+            return { content: [{ type: 'text', text: `Memory [${params.id}] deleted successfully` }] };
+          }
+
+          // Entity management
+          case 'list-entities': {
+            data = await bbFetch(cfg, `${base}/entities/${agentId(cfg, api)}`);
+            const entities = data.entities || data.results || [];
+            if (entities.length === 0) {
+              return { content: [{ type: 'text', text: 'No entities found.' }] };
+            }
+
+            const formatted = entities.slice(0, 50).map((e: any, i: number) => {
+              const name = e.name || e._key;
+              const memCount = e.memoryCount || e.memories || 0;
+              const imp = e.importance ? Math.round(e.importance) : '?';
+              return `${i + 1}. ${name} (${memCount} memories, importance: ${imp}/10)`;
+            }).join('\n');
+
+            return { content: [{ type: 'text', text: `Found ${entities.length} entities:\n\n${formatted}` }] };
+          }
+
+          case 'entity-memories': {
+            if (!params.entityId) {
+              return { content: [{ type: 'text', text: 'Entity ID required for entity-memories action' }], isError: true };
+            }
+
+            data = await bbFetch(cfg, `${base}/entities/${agentId(cfg, api)}/${params.entityId}`);
+            const memories = data.memories || [];
+            if (memories.length === 0) {
+              return { content: [{ type: 'text', text: `No memories found for entity [${params.entityId}].` }] };
+            }
+
+            const formatted = memories.map((m: any, i: number) => {
+              const imp = displayImportance(m.importance);
+              return `${i + 1}. [${m.id}] ${m.content} (${m.type}, ${imp}/10)`;
+            }).join('\n');
+
+            return { content: [{ type: 'text', text: `Memories for entity [${params.entityId}]:\n\n${formatted}` }] };
+          }
+
+          case 'merge-entities': {
+            if (!params.entityId || !params.targetEntityId) {
+              return { content: [{ type: 'text', text: 'Both entityId and targetEntityId required for merge-entities' }], isError: true };
+            }
+
+            await bbFetch(cfg, `${base}/entities/${agentId(cfg, api)}/merge`, {
+              method: 'POST',
+              body: JSON.stringify({
+                sourceEntity: params.entityId,
+                targetEntity: params.targetEntityId,
+              }),
+            });
+
+            return { content: [{ type: 'text', text: `Entity [${params.entityId}] merged into [${params.targetEntityId}]` }] };
+          }
+
+          // Edge management
+          case 'create-edge': {
+            if (!params.fromId || !params.toId || !params.relationship) {
+              return { content: [{ type: 'text', text: 'fromId, toId, and relationship required for create-edge' }], isError: true };
+            }
+
+            await bbFetch(cfg, `${base}/edges`, {
+              method: 'POST',
+              body: JSON.stringify({
+                from: params.fromId,
+                to: params.toId,
+                type: params.relationship,
+                agent: agentId(cfg, api),
+              }),
+            });
+
+            return { content: [{ type: 'text', text: `Edge created: [${params.fromId}] --${params.relationship}--> [${params.toId}]` }] };
+          }
+
+          // Graph analysis (moved from memtap_graph)
+          case 'graph-overview': {
+            data = await bbFetch(cfg, `${base}/graph/overview`);
+            let output = `Graph Overview:\n`;
+            output += `Memories: ${data.totalMemories || '?'}\n`;
+            output += `Entities: ${data.totalEntities || '?'}\n`;
+            output += `Edges: ${data.totalEdges || '?'}\n`;
+
+            if (data.topEntities?.length) {
+              output += `\nMost connected entities:\n`;
+              output += data.topEntities.slice(0, 10).map((e: any, i: number) =>
+                `  ${i + 1}. ${e.name} (${e.degree} connections)`
+              ).join('\n');
+            }
+
+            if (data.edgeTypes?.length) {
+              output += `\nEdge type distribution:\n`;
+              output += data.edgeTypes.slice(0, 10).map((et: any) =>
+                `  - ${et.type}: ${et.count} edges`
+              ).join('\n');
+            }
+
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          case 'graph-gaps': {
+            data = await bbFetch(cfg, `${base}/graph/gaps`);
+            const orphans = data.orphans || [];
+            const weaklyConnected = data.weaklyConnected || [];
+
+            let output = `Graph Gaps Analysis:\n`;
+            output += `Orphan memories: ${orphans.length}\n`;
+            output += `Weakly connected: ${weaklyConnected.length}\n\n`;
+
+            if (orphans.length > 0) {
+              output += `Orphan memories (no connections):\n`;
+              output += orphans.slice(0, 10).map((m: any, i: number) =>
+                `  ${i + 1}. [${m.id}] ${m.summary || m.content} (${m.type})`
+              ).join('\n');
+            }
+
+            if (weaklyConnected.length > 0) {
+              output += `\nWeakly connected (<=1 connection):\n`;
+              output += weaklyConnected.slice(0, 10).map((m: any, i: number) =>
+                `  ${i + 1}. [${m.id}] ${m.summary || m.content} (${m.connections || 1} connections)`
+              ).join('\n');
+            }
+
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          case 'graph-clusters': {
+            data = await bbFetch(cfg, `${base}/graph/clusters`);
+            const clusters = data.clusters || [];
+
+            if (clusters.length === 0) {
+              return { content: [{ type: 'text', text: 'No clusters detected in the graph.' }] };
+            }
+
+            let output = `Graph Clusters (${clusters.length} found):\n\n`;
+            output += clusters.slice(0, 10).map((c: any, i: number) => {
+              const entities = (c.entities || []).slice(0, 5).join(', ');
+              const moreEntities = c.entities?.length > 5 ? ` (+${c.entities.length - 5} more)` : '';
+              return `${i + 1}. Cluster ${c.id || i + 1} (${c.size || c.memories?.length || '?'} memories)\n   Topics: ${entities}${moreEntities}`;
+            }).join('\n\n');
+
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          case 'graph-connections': {
+            if (!params.from || !params.to) {
+              return { content: [{ type: 'text', text: 'Both from and to memory IDs required for graph-connections' }], isError: true };
+            }
+
+            data = await bbFetch(cfg, `${base}/graph/connections?from=${params.from}&to=${params.to}`);
+            const paths = data.paths || [];
+
+            if (paths.length === 0) {
+              return { content: [{ type: 'text', text: `No paths found between [${params.from}] and [${params.to}]` }] };
+            }
+
+            let output = `Paths between [${params.from}] and [${params.to}] (${paths.length} found):\n\n`;
+            output += paths.slice(0, 5).map((path: any, i: number) => {
+              const steps = (path.steps || path.nodes || []).map((step: any) =>
+                `[${step.id}] --${step.edgeType || 'connected'}--> `
+              ).join('');
+              return `${i + 1}. ${steps}[${params.to}] (${path.length || path.hops || '?'} hops)`;
+            }).join('\n');
+
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          case 'graph-traverse': {
+            if (!params.start) {
+              return { content: [{ type: 'text', text: 'Start memory ID required for graph-traverse' }], isError: true };
+            }
+
+            const traverseUrl = `${base}/graph/traverse?start=${params.start}${params.depth ? `&depth=${params.depth}` : ''}`;
+            data = await bbFetch(cfg, traverseUrl);
+            const nodes = data.nodes || data.memories || [];
+
+            if (nodes.length === 0) {
+              return { content: [{ type: 'text', text: `No nodes found starting from [${params.start}]` }] };
+            }
+
+            let output = `Graph traversal from [${params.start}] (${nodes.length} nodes found):\n\n`;
+            output += nodes.map((node: any, i: number) => {
+              const hop = node.distance || node.depth || node.hop || 0;
+              return `${i + 1}. [${node.id}] ${node.summary || node.content} (${hop}-hop${node.via ? `, via: ${node.via}` : ''})`;
+            }).join('\n');
+
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          // Maintenance actions (moved from memtap_maintenance)
+          case 'decay-report': {
+            data = await bbFetch(cfg, `${base}/maintenance/decay-report`);
+            const results = data.results || data.memories || [];
+            if (results.length === 0) {
+              return { content: [{ type: 'text', text: 'All memories above decay threshold.' }] };
+            }
+            let output = `Decay Report: ${results.length} memories decayed\n\n`;
+            output += results.slice(0, 20).map((m: any, i: number) => {
+              const eff = m.effectiveImportance ?? '?';
+              const days = m.daysSinceAccess ?? '?';
+              return `  ${i + 1}. [${m.id}] ${m.summary} (effective: ${eff}/10, ${days} days)`;
+            }).join('\n');
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          case 'contradictions': {
+            data = await bbFetch(cfg, `${base}/maintenance/contradictions`);
+            const results = data.results || data.contradictions || [];
+            if (results.length === 0) {
+              return { content: [{ type: 'text', text: 'No contradictions found.' }] };
+            }
+            let output = `Contradictions: ${results.length} pair(s) found\n\n`;
+            output += results.map((c: any, i: number) => {
+              const m1 = c.memory1 || c;
+              const m2 = c.memory2 || c;
+              return `  ${i + 1}. "${m1.summary || m1.from}" CONTRADICTS "${m2.summary || m2.to}"`;
+            }).join('\n');
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          case 'dedup-scan': {
+            data = await bbFetch(cfg, `${base}/maintenance/dedup-scan`, { method: 'POST', body: '{}' });
+            const dupes = data.duplicates || [];
+            if (dupes.length === 0) {
+              return { content: [{ type: 'text', text: 'No duplicates detected.' }] };
+            }
+            let output = `Dedup Scan: ${dupes.length} potential duplicate(s)\n\n`;
+            output += dupes.slice(0, 20).map((d: any, i: number) => {
+              const m1 = d.memory1 || d;
+              const m2 = d.memory2 || d;
+              const kind = d.type === 'update_chain' ? 'Update chain' : 'Similar content';
+              return `  ${i + 1}. [${kind}] "${m1.summary || m1.older}" vs "${m2.summary || m2.newer}"`;
+            }).join('\n');
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          case 'resolve-contradictions': {
+            data = await bbFetch(cfg, `${base}/maintenance/contradictions`);
+            const contradictions = data.results || data.contradictions || [];
+            if (contradictions.length === 0) {
+              return { content: [{ type: 'text', text: 'No contradictions to resolve.' }] };
+            }
+
+            let resolved = 0;
+            const resolutions: string[] = [];
+
+            for (const c of contradictions.slice(0, 10)) {
+              const m1 = c.memory1 || c;
+              const m2 = c.memory2 || c;
+              const m1Summary = m1.summary || m1.content || m1.from || '';
+              const m2Summary = m2.summary || m2.content || m2.to || '';
+
+              try {
+                const llmUrl = cfg.llmUrl || 'http://127.0.0.1:18789/v1/chat/completions';
+                const model = cfg.llmModel || 'anthropic/claude-sonnet-4-20250514';
+                const llmRes = await fetch(llmUrl, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    model,
+                    max_tokens: 500,
+                    messages: [
+                      { role: 'system', content: 'You resolve contradictions between two memories. Decide which is more current/accurate. Respond with JSON: {"keep": 1 or 2, "reason": "short reason"}' },
+                      { role: 'user', content: `Memory 1: ${m1Summary}\nMemory 2: ${m2Summary}` },
+                    ],
+                  }),
+                });
+                if (!llmRes.ok) continue;
+                const llmData = await llmRes.json();
+                const text = llmData.choices?.[0]?.message?.content?.trim() || '';
+                const cleaned = text.replace(/^```json?\n?/m, '').replace(/\n?```$/m, '').trim();
+                const verdict = JSON.parse(cleaned);
+
+                const keepId = verdict.keep === 1 ? (m1.id || m1._key) : (m2.id || m2._key);
+                const archiveId = verdict.keep === 1 ? (m2.id || m2._key) : (m1.id || m1._key);
+
+                if (keepId && archiveId) {
+                  await bbFetch(cfg, `${base}/maintenance/resolve-contradiction`, {
+                    method: 'POST',
+                    body: JSON.stringify({ keep: keepId, archive: archiveId, reason: verdict.reason }),
+                  });
+                  resolved++;
+                  resolutions.push(`Kept [${keepId}], archived [${archiveId}]: ${verdict.reason}`);
+                }
+              } catch { /* skip failures */ }
+            }
+
+            let output = `Resolved: ${resolved}/${contradictions.length}\n\n`;
+            output += resolutions.map((r, i) => `  ${i + 1}. ${r}`).join('\n');
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          case 'run-all': {
+            data = await bbFetch(cfg, `${base}/maintenance/run-all`, { method: 'POST', body: '{}' });
+            const decay = data.decay || {};
+            const contras = data.contradictions || {};
+            const dedup = data.duplicates || {};
+
+            let output = 'Maintenance Report\n\n';
+            const decayCount = decay.count ?? (decay.results || []).length;
+            output += `Decay: ${decayCount} memories below threshold\n`;
+            const contraCount = contras.count ?? (contras.results || []).length;
+            output += `Contradictions: ${contraCount} pair(s)\n`;
+            const dedupCount = dedup.count ?? (dedup.results || []).length;
+            output += `Duplicates: ${dedupCount} potential duplicate(s)\n`;
+
+            return { content: [{ type: 'text', text: output }] };
+          }
+
+          // Attachment management (moved from memtap_attach)
+          case 'attach': {
+            if (!params.filename || !params.fileContent) {
+              return { content: [{ type: 'text', text: 'filename and fileContent required for attach action' }], isError: true };
+            }
+
+            const body: any = {
+              filename: params.filename,
+              content: params.fileContent,
+              agent: agentId(cfg, api),
+            };
+            if (params.mimeType) body.mimeType = params.mimeType;
+            if (params.entityNames?.length) body.entityNames = params.entityNames;
+
+            data = await bbFetch(cfg, `${base}/attachments`, {
+              method: 'POST',
+              body: JSON.stringify(body),
+            });
+
+            const entities = (data.linkedEntities || []).join(', ');
+            let response = `File attached [${data.id}]: ${params.filename}`;
+            if (entities) response += `\nLinked to entities: ${entities}`;
+
+            return { content: [{ type: 'text', text: response }] };
+          }
+
+          default:
+            return { content: [{ type: 'text', text: `Unknown management action: ${params.action}` }], isError: true };
+        }
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `xmem ${params.action} error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  // ── OLD TOOLS REMOVED - Replaced by memtap_manage, memtap_analyze, memtap_track ───
+
+  // ── Tool: memtap_graph ───────────────────────────────────────────────────
+
+  // ── Tool: memtap_decide ──────────────────────────────────────────────────
+
+  // ── Tool: memtap_memory ──────────────────────────────────────────────────
+
+  // ── Tool: memtap_entities ─────────────────────────────────────────────────
+
+  // ── Tool: memtap_edges ────────────────────────────────────────────────────
+
+  // ── Tool: memtap_consolidate ──────────────────────────────────────────────
+
+  // ── Tool: memtap_profile ──────────────────────────────────────────────────
+
+  // ── Tool: memtap_export ───────────────────────────────────────────────────
+
+  // ── Tool: memtap_attach (File/Attachment Support) ───────────────────────────
+
+  // ── Tool: memtap_health (Enhanced Neural Monitoring) ────────────────────────
+
+  api.registerTool({
+    name: 'memtap_health',
+    description:
+      'Check xmem server health and get neural system statistics. Actions:\n' +
+      '- health: server health check (version, counts)\n' +
+      '- stats: detailed statistics (by type, by agent, entity/edge counts)\n' +
+      '- neural: neuromimetic system status (working memory, attention, consolidation)\n' +
+      '- performance: system performance metrics (cache hits, response times, memory usage)\n' +
+      '- analytics: user behavior analytics (engagement, success rates, patterns)',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['health', 'stats', 'neural', 'performance', 'analytics'],
+          description: 'Which check to run (default: health)',
+        },
+        agent: { type: 'string', description: 'Specific agent for neural/performance analysis (optional)' },
+        timeRange: { type: 'string', description: 'Time range for analytics (1h, 24h, 7d) default: 24h' }
+      },
+    },
+    async execute(_id: string, params: { action?: string; agent?: string; timeRange?: string }) {
+      const cfg = getConfig(api);
+      const base = baseUrl(cfg);
+      const action = params.action || 'health';
+
+      try {
+        let data: any;
+
+        switch (action) {
+          case 'health':
+            data = await bbFetch(cfg, `${base}/health`);
+            const counts = data.counts || {};
+            return { content: [{ type: 'text', text: `xmem: ${data.status}\nServer: ${data.arango || data.version || 'unknown'}\nMemories: ${counts.memories ?? '?'} | Entities: ${counts.entities ?? '?'} | Edges: ${counts.edges ?? '?'}` }] };
+
+          case 'stats':
+            data = await bbFetch(cfg, `${base}/stats`);
+            const byType = (data.byType || []).map((t: any) => `  ${t.type}: ${t.count}`).join('\n');
+            const byAgent = (data.byAgent || []).map((a: any) => `  ${a.agent}: ${a.count}`).join('\n');
+            return { content: [{ type: 'text', text: `xmem Stats:\nTotal: ${data.total ?? '?'} memories | ${data.entityCount ?? '?'} entities | ${data.edgeCount ?? '?'} edges\n\nBy type:\n${byType || '  (none)'}\n\nBy agent:\n${byAgent || '  (none)'}` }] };
+
+          case 'neural':
+            return { content: [{ type: 'text', text: generateNeuralReport(params.agent) }] };
+
+          case 'performance':
+            return { content: [{ type: 'text', text: generatePerformanceReport(params.agent) }] };
+
+          case 'analytics':
+            return { content: [{ type: 'text', text: generateAnalyticsReport(params.agent, params.timeRange || '24h') }] };
+
+          default:
+            return { content: [{ type: 'text', text: `Unknown health action: ${action}` }], isError: true };
+        }
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `xmem health error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  // ── Tool: memtap_monitor (Real-time Neural Activity) ─────────────────────
+
+  // ── Tool: memtap_onboard ─────────────────────────────────────────────────
+
+  // preMessage hook removed in v5.4.0 — replaced by before_prompt_build (Mem0-style)
+  // See git history for the original Neuromimetic Tiered Memory Recall implementation
+
+
+  // ── Hook: Server-Side Capture (message_completed) ──────────────────────────
+  // v4.0.1: Extraction moved to server. Plugin posts user+assistant conversations to /capture.
+  // We buffer user messages per conversation, then capture the pair when the assistant replies.
+
+  const conversationBuffers = new Map<string, Array<{
+    role: 'user' | 'assistant';
+    content: string;
+    timestamp: string;
+    memoryIntent?: boolean;
+    intentType?: 'explicit' | 'preference' | 'fact' | 'instruction';
+    intentPattern?: string;
+  }>>();
+
+  const MAX_BUFFER_MESSAGES = 10; // 5 pairs
+  const BUFFER_TTL_MS = 30 * 60 * 1000; // 30 minutes
+
+  function getBuffer(conversationId: string): Array<{ role: 'user' | 'assistant'; content: string; timestamp: string; memoryIntent?: boolean; intentType?: 'explicit' | 'preference' | 'fact' | 'instruction'; intentPattern?: string }> {
+    let buf = conversationBuffers.get(conversationId);
+    if (!buf) {
+      buf = [];
+      conversationBuffers.set(conversationId, buf);
+    }
+    // Trim old messages
+    const cutoff = Date.now() - BUFFER_TTL_MS;
+    while (buf.length > 0 && new Date(buf[0].timestamp).getTime() < cutoff) {
+      buf.shift();
+    }
+    // Trim to max size
+    while (buf.length > MAX_BUFFER_MESSAGES) {
+      buf.shift();
+    }
+    return buf;
+  }
+
+  // Capture user's inbound message (store for pairing with assistant reply)
+  // Track onboarding status in-memory (checked once per gateway lifecycle)
+  let onboardingChecked = false;
+
+  api.registerHook(
+    'message:received',
+    async (event: any) => {
+      console.log('[memtap] message:received hook FIRED, ctx keys:', Object.keys(event?.context || {}).join(','));
+      const cfg = getConfig(api);
+
+      // [v6.0] Onboarding moved to agent:bootstrap (single canonical location).
+      // Previously ran in two places which caused duplicate captures on startup.
+
+      const ctx = event?.context || {};
+      const content = ctx.content || '';
+      if (!content || typeof content !== 'string') return;
+      if (content === 'NO_REPLY' || content === 'HEARTBEAT_OK') return;
+
+      const conversationId = ctx.conversationId || ctx.from || 'default';
+      const buf = getBuffer(conversationId);
+
+      // Detect memory intent
+      const intentResult = detectMemoryIntent(content);
+
+      if (cfg.debug && intentResult.hasIntent) {
+        console.log(`[memtap] Memory intent detected: ${intentResult.intentType} (${intentResult.matchedPattern})`);
+      }
+
+      // Create buffer entry with intent information
+      const bufferEntry: any = {
+        role: 'user' as const,
+        content,
+        timestamp: new Date().toISOString()
+      };
+
+      if (intentResult.hasIntent) {
+        bufferEntry.memoryIntent = true;
+        bufferEntry.intentType = intentResult.intentType;
+        bufferEntry.intentPattern = intentResult.matchedPattern;
+      }
+
+      // Always buffer messages with detected intent, even if capture is disabled
+      if (!cfg.captureEnabled && !cfg.autoCapture && !intentResult.hasIntent) return;
+
+      buf.push(bufferEntry);
+    },
+    {
+      name: 'memtap.capture-inbound',
+      description: 'Buffer inbound user messages for capture pairing',
+    }
+  );
+
+  // Capture assistant's outbound reply (pair with buffered user message, then POST to /capture)
+  api.registerHook(
+    'message:sent',
+    async (event: any) => {
+      console.log('[memtap] message:sent hook FIRED, ctx keys:', Object.keys(event?.context || {}).join(','));
+      const cfg = getConfig(api);
+
+      const ctx = event?.context || {};
+      const assistantContent = ctx.content || '';
+      console.log('[memtap] assistantContent length:', assistantContent.length, 'preview:', String(assistantContent).substring(0, 60));
+      if (!assistantContent || typeof assistantContent !== 'string') return;
+      if (assistantContent === 'NO_REPLY' || assistantContent === 'HEARTBEAT_OK') return;
+      if (ctx.success === false) return;
+
+      const conversationId = ctx.conversationId || ctx.to || ctx.groupId || 'default';
+      const buf = getBuffer(conversationId);
+      buf.push({ role: 'assistant', content: assistantContent, timestamp: new Date().toISOString() });
+
+      // Get last user message for backward compat and check for memory intent
+      const lastUserMsg = [...buf].reverse().find(m => m.role === 'user');
+      const hasMemoryIntent = lastUserMsg?.memoryIntent || false;
+
+      // Skip length check if message has memory intent (explicit user request)
+      if (!hasMemoryIntent) {
+        if (!cfg.captureEnabled && !cfg.autoCapture) {
+          console.log('[memtap] capture disabled, skipping');
+          return;
+        }
+        if (assistantContent.length < (cfg.captureMinLength || 80)) return;
+      }
+
+      try {
+        const capturePayload: any = {
+          agent: agentId(cfg, api),
+          conversation: {
+            // Multi-turn (new)
+            messages: buf.map(m => ({
+              role: m.role,
+              content: m.content,
+              timestamp: m.timestamp,
+              ...(m.memoryIntent && {
+                memoryIntent: m.memoryIntent,
+                intentType: m.intentType,
+                intentPattern: m.intentPattern
+              })
+            })),
+            // Backward compat (old)
+            userMessage: lastUserMsg?.content,
+            assistantMessage: assistantContent,
+            context: {
+              channel: ctx.channelId,
+              conversationId,
+              timestamp: new Date().toISOString(),
+            },
+          },
+        };
+
+        // Add memory intent metadata at top level if present
+        if (hasMemoryIntent) {
+          capturePayload.memoryIntent = true;
+          capturePayload.intentType = lastUserMsg?.intentType;
+          capturePayload.priority = 'high'; // Always capture memory intent messages
+        }
+
+        await bbFetch(cfg, `${baseUrl(cfg)}/capture`, {
+          method: 'POST',
+          body: JSON.stringify(capturePayload),
+        });
+        if (cfg.debug) console.log('[memtap] capture posted');
+      } catch (err) {
+        // Silent fail — capture is non-critical
+        if (cfg.debug) console.error('[memtap] capture failed:', err);
+      }
+    },
+    {
+      name: 'memtap.server-capture',
+      description: 'Server-side memory extraction via /v1/capture',
+    }
+  );
+
+  // [v6.0] Removed: duplicate message:sent and session_end capture hooks.
+  // The single message:sent hook above (memtap.server-capture) is the canonical
+  // capture path. session_end flushing is no longer needed because every
+  // message:sent already posts to /capture with the full multi-turn buffer.
+
+  // ── Auto-Recall via before_prompt_build (like Mem0) ────────────────────────
+  // Injects relevant memories as system-context, NOT as assistant prefill.
+  // This avoids the "assistant message prefill" error on Opus via OpenRouter.
+
+  const RECALL_TIMEOUT_MS = 8000;
+
+  api.on('before_prompt_build', async (event: any, ctx: any) => {
+    const cfg = getConfig(api);
+    const prompt = event?.prompt || '';
+    if (!prompt || prompt.length < 5) return;
+
+    // Skip system/bootstrap prompts
+    const promptLower = prompt.toLowerCase();
+    if (promptLower.includes('a new session was started') ||
+        promptLower.includes('session startup sequence') ||
+        promptLower.startsWith('run your session')) {
+      return;
+    }
+
+    const currentAgent = agentId(cfg, api);
+    const recallWork = async () => {
+      try {
+        const query = prompt.slice(0, 500); // Limit query length
+        const res = await bbFetch(cfg, `${baseUrl(cfg)}/recall?q=${encodeURIComponent(query)}&agent=${currentAgent}&limit=5`);
+        const memories = res.memories || res.results || res || [];
+        const validMemories = Array.isArray(memories) ? memories.filter((m: any) => m.content || m.summary) : [];
+
+        if (validMemories.length === 0) return undefined;
+
+        const memoryContext = validMemories.map((m: any) =>
+          `- [${m.type || 'memory'}] ${m.content || m.summary}${m.tags?.length ? ` [${m.tags.join(', ')}]` : ''}`
+        ).join('\n');
+
+        console.log(`[memtap] before_prompt_build: injecting ${validMemories.length} memories as system context`);
+
+        return {
+          prependContext: `<memtap-memories>\nRelevant memories from your long-term knowledge graph:\n${memoryContext}\n</memtap-memories>`
+        };
+      } catch (err: any) {
+        console.warn(`[memtap] before_prompt_build recall failed: ${err.message}`);
+        return undefined;
+      }
+    };
+
+    try {
+      const timeout = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), RECALL_TIMEOUT_MS));
+      return await Promise.race([recallWork(), timeout]);
+    } catch {
+      return undefined;
+    }
+  });
+
+  // [v6.0] Removed: agent_end capture hook.
+  // It sent a malformed payload (no `conversation` wrapper) that the server
+  // silently rejected as validation error. The message:sent hook above
+  // already covers every assistant reply.
+
+  /* ── LEGACY: Supplements disabled — cause assistant prefill on Opus/OpenRouter ──
+  // Replaced by before_prompt_build + agent_end hooks above (Mem0-style).
+  // registerMemoryCorpusSupplement and registerMemoryPromptSupplement both inject
+  // as assistant-role content which OpenRouter rejects for Claude Opus.
+  // Keep commented for reference until OpenClaw fixes supplement injection.
+  */
+
+  // ── Hook: Auto-Onboarding & Instructions (agent:bootstrap) ────────────────
+
+  api.registerHook(
+    'agent:bootstrap',
+    async (event: any) => {
+      console.log('[memtap] agent:bootstrap hook FIRED');
+      const cfg = getConfig(api);
+      const currentAgent = agentId(cfg, api);
+      const bootstrapFiles = event.context?.bootstrapFiles || [];
+      console.log(`[memtap] bootstrap: agent=${currentAgent}, bootstrapFiles=${bootstrapFiles.length}, cfg.serverUrl=${cfg.serverUrl}`);
+
+      // ── Auto-onboarding: scrape workspace .md files on first run ──
+      try {
+        console.log(`[memtap] bootstrap: checking onboarded status at ${baseUrl(cfg)}/memories?tags=system:onboarded`);
+        const searchRes = await bbFetch(cfg, `${baseUrl(cfg)}/memories?tags=system:onboarded&agent=${currentAgent}&limit=1`);
+        const memories = searchRes.memories || searchRes.results || searchRes || [];
+        const isOnboarded = Array.isArray(memories) && memories.length > 0 &&
+          (memories[0].tags || []).includes('system:onboarded');
+
+        if (!isOnboarded) {
+          logger.info?.('[memtap] First run detected — auto-onboarding workspace .md files') ??
+            console.log('[memtap] First run detected — auto-onboarding workspace .md files');
+
+          const workspaceRoot = api?.context?.workspace || process.cwd();
+          console.log(`[memtap] onboarding workspace root: ${workspaceRoot}`);
+          const captured = await captureWorkspaceMdFiles(cfg, currentAgent, workspaceRoot);
+
+          // Create system:onboarded marker memory
+          await bbFetch(cfg, `${baseUrl(cfg)}/memories`, {
+            method: 'POST',
+            body: JSON.stringify({
+              content: `Onboarded on ${new Date().toISOString()} — captured ${captured} workspace .md files`,
+              agent: currentAgent,
+              type: 'fact',
+              importance: 0.1,
+              tags: ['system:onboarded'],
+              source: 'plugin:auto-onboard',
+            }),
+          });
+
+          logger.info?.(`[memtap] Auto-onboarding complete: ${captured} files captured`) ??
+            console.log(`[memtap] Auto-onboarding complete: ${captured} files captured`);
+        }
+      } catch (err: any) {
+        logger.warn?.(`[memtap] Auto-onboarding failed: ${err.message}`) ??
+          console.warn(`[memtap] Auto-onboarding failed: ${err.message}`);
+      }
+
+      // ── xmem Agent Instructions ──
+      // DISABLED: bootstrapFiles.push may cause assistant prefill error
+      // TODO: investigate if push to bootstrapFiles triggers prefill on Opus/OpenRouter
+      /*
+      bootstrapFiles.push({
+        name: 'MEMTAP_INSTRUCTIONS.md',
+        path: 'MEMTAP_INSTRUCTIONS.md',
+        filePath: 'MEMTAP_INSTRUCTIONS.md',
+        content: `# xmem — Your Long-Term Memory System
+
+You have a persistent knowledge graph powered by xmem. Use it actively!
+
+## Core Tools (use these frequently)
+
+### Remembering
+- **memtap_remember** — Store important facts, decisions, preferences, instructions
+  - Use when: user shares personal info, makes a decision, states a preference, gives you an instruction
+  - Always set appropriate type (fact, preference, decision, identity, event, goal, task)
+
+### Recalling
+- **memtap_recall** — Search your memory before answering questions
+  - Use when: user asks about something you might have discussed before
+  - Use when: you need context about a project, person, or decision
+
+## When to Remember (automatically detect these)
+- User says "merk dir", "remember this", "vergiss nicht", "note this down"
+- User shares: name, address, preferences, work info, project details
+- Important decisions are made
+- User gives persistent instructions ("ab jetzt immer...", "from now on...")
+
+## When to Recall
+- Before answering any question that could benefit from prior context
+- When user references something from a previous conversation
+
+## Advanced Tools
+- **memtap_manage** — Memory management: get/update/delete memories, entities, edges, graph analysis
+- **memtap_analyze** — Deep analysis: GraphRAG, bulletins, inference, profiles, export
+- **memtap_track** — Decision tracking: create/resolve decisions, record outcomes
+- **memtap_scan** — Ingest workspace .md files into memory
+- **memtap_intent** — Configure memory intent detection patterns
+
+## Rules
+- Recall BEFORE you say "I don't remember" or "I'm not sure"
+- Store important things IMMEDIATELY, don't wait
+- Use tags and types for better organization
+`,
+        missing: false,
+        source: 'memtap-instructions',
+      });
+    */
+    },
+    {
+      name: 'memtap.bootstrap-onboard',
+      description: 'Auto-onboarding with workspace MD scraping and instructions injection',
+    }
+  );
+
+  // ── Hook: Persistent Dream-Cycle & Neural Maintenance (periodic) ──────────
+
+  api.registerHook(
+    'periodic',
+    async (event: any) => {
+      const cfg = getConfig(api);
+      const currentAgentId = agentId(cfg, api);
+
+      // Dream-cycle with API-persisted schedule (survives gateway restarts)
+      if (await shouldRunDreamMode(cfg, currentAgentId)) {
+        logger.info?.('[memtap] Starting persistent dream cycle...') ??
+          console.log('[memtap] Starting persistent dream cycle...');
+
+        // In-memory consolidation (chunks, episodics, patterns)
+        await dreamModeConsolidation(cfg);
+
+        // Scan workspace .md files and capture via API
+        const captured = await captureWorkspaceMdFiles(cfg, currentAgentId);
+        if (captured > 0) {
+          logger.info?.(`[memtap] Dream: captured ${captured} workspace .md files`) ??
+            console.log(`[memtap] Dream: captured ${captured} workspace .md files`);
+        }
+
+        // Persist completion date to API
+        await markDreamCompleted(cfg, currentAgentId);
+
+        logger.info?.('[memtap] Dream cycle completed for today') ??
+          console.log('[memtap] Dream cycle completed for today');
+      }
+
+      // Neural maintenance (low probability)
+      if (Math.random() < 0.05) {
+        await neuralMaintenance();
+      }
+    },
+    {
+      name: 'memtap.dream-consolidation',
+      description: 'Persistent dream-cycle with API-backed schedule, workspace MD capture, and neural maintenance',
+    }
+  );
+
+// ── Neural Monitoring & Analytics Functions ──────────────────────────────────
+
+function generateNeuralReport(agentFilter?: string): string {
+  const now = Date.now();
+  let report = `# 🧠 xmem Neural System Report\n\n`;
+
+  // Working Memory Analysis
+  report += `## Working Memory States:\n`;
+  let wmCount = 0;
+  for (const [agentId, wm] of workingMemoryState.entries()) {
+    if (agentFilter && agentId !== agentFilter) continue;
+    wmCount++;
+    
+    const age = Math.round((now - wm.lastUpdate) / (1000 * 60));
+    const loadStatus = wm.cognitiveLoad > 0.8 ? '🔴 HIGH' : 
+                      wm.cognitiveLoad > 0.5 ? '🟡 MEDIUM' : '🟢 LOW';
+    
+    report += `  **${agentId}:**\n`;
+    report += `    Focus: [${wm.currentFocus.join(', ')}]\n`;
+    report += `    Spotlight: "${wm.attentionSpotlight}"\n`;
+    report += `    Load: ${Math.round(wm.cognitiveLoad * 100)}% ${loadStatus}\n`;
+    report += `    Active Memories: ${wm.activeMemories.length}\n`;
+    report += `    Last Update: ${age}min ago\n\n`;
+  }
+  if (wmCount === 0) report += `  No active working memory states\n\n`;
+
+  // Conversation Context Analysis
+  report += `## Conversation Contexts:\n`;
+  let ctxCount = 0;
+  for (const [agentId, ctx] of conversationState.entries()) {
+    if (agentFilter && agentId !== agentFilter) continue;
+    ctxCount++;
+    
+    const lastAccess = ctx.lastMemoryAccess ? 
+      Math.round((now - ctx.lastMemoryAccess) / (1000 * 60)) + 'min ago' : 
+      'never';
+    
+    report += `  **${agentId}:**\n`;
+    report += `    Topics: [${ctx.recentTopics.join(', ')}]\n`;
+    report += `    Dominant: "${ctx.dominantTopic || 'none'}"\n`;
+    report += `    Attention: ${ctx.attentionLevel} | Emotion: ${ctx.emotionalContext}\n`;
+    report += `    Engagement: ${ctx.userEngagement} | Queries: ${ctx.memoryQueryCount}\n`;
+    report += `    Last Memory Access: ${lastAccess}\n\n`;
+  }
+  if (ctxCount === 0) report += `  No active conversation contexts\n\n`;
+
+  // Episodic Memory Summary
+  report += `## Episodic Memories:\n`;
+  let episodicCount = 0;
+  for (const [agentId, episodes] of episodicMemories.entries()) {
+    if (agentFilter && agentId !== agentFilter) continue;
+    episodicCount += episodes.length;
+    
+    const avgEmotion = episodes.length > 0 ? 
+      episodes.reduce((sum, e) => sum + e.emotionalIntensity, 0) / episodes.length : 0;
+    const avgConsolidation = episodes.length > 0 ? 
+      episodes.reduce((sum, e) => sum + e.consolidationScore, 0) / episodes.length : 0;
+    
+    report += `  **${agentId}:** ${episodes.length} episodes\n`;
+    report += `    Avg Emotional Intensity: ${Math.round(avgEmotion * 100)}%\n`;
+    report += `    Avg Consolidation: ${Math.round(avgConsolidation * 100)}%\n`;
+  }
+  report += `  Total Episodic Memories: ${episodicCount}\n\n`;
+
+  // Memory Chunks Analysis
+  report += `## Memory Chunks:\n`;
+  let chunkCount = 0;
+  for (const [agentId, chunks] of memoryChunks.entries()) {
+    if (agentFilter && agentId !== agentFilter) continue;
+    chunkCount += chunks.length;
+    
+    const strongChunks = chunks.filter(c => c.strength > 0.8).length;
+    const concepts = chunks.map(c => c.abstractConcept).slice(0, 3).join(', ');
+    
+    report += `  **${agentId}:** ${chunks.length} chunks (${strongChunks} strong)\n`;
+    report += `    Top Concepts: ${concepts}\n`;
+  }
+  report += `  Total Memory Chunks: ${chunkCount}\n\n`;
+
+  return report;
+}
+
+function generatePerformanceReport(agentFilter?: string): string {
+  let report = `# ⚡ xmem Performance Report\n\n`;
+
+  // Cache Performance
+  report += `## Cache Performance:\n`;
+  let totalCacheEntries = 0;
+  let totalRetrievals = 0;
+  let hitRate = 0;
+
+  for (const [key, cached] of memoryCache.entries()) {
+    if (agentFilter && !key.startsWith(agentFilter + ':')) continue;
+    totalCacheEntries++;
+    totalRetrievals += cached.retrievalCount || 0;
+  }
+
+  if (totalCacheEntries > 0) {
+    hitRate = totalRetrievals / totalCacheEntries;
+  }
+
+  report += `  Cache Entries: ${totalCacheEntries}\n`;
+  report += `  Total Retrievals: ${totalRetrievals}\n`;
+  report += `  Avg Hit Rate: ${Math.round(hitRate * 100)}%\n`;
+  report += `  Cache Efficiency: ${hitRate > 1.5 ? '🟢 EXCELLENT' : hitRate > 0.8 ? '🟡 GOOD' : '🔴 POOR'}\n\n`;
+
+  // User Profile Performance
+  report += `## User Profiles:\n`;
+  let totalProfiles = 0;
+  let totalQueries = 0;
+  let totalSuccessful = 0;
+
+  for (const [agentId, profile] of userProfiles.entries()) {
+    if (agentFilter && agentId !== agentFilter) continue;
+    totalProfiles++;
+    totalQueries += profile.totalQueries;
+    totalSuccessful += profile.successfulRecalls;
+
+    if (!agentFilter) {
+      const successRate = profile.totalQueries > 0 ? 
+        Math.round((profile.successfulRecalls / profile.totalQueries) * 100) : 0;
+      
+      report += `  **${agentId}:**\n`;
+      report += `    Queries: ${profile.totalQueries} | Success: ${successRate}%\n`;
+      report += `    Sensitivity: ${profile.recallSensitivity} | Complexity: ${profile.averageQueryComplexity.toFixed(1)}\n`;
+      report += `    Sleep Cycles: ${profile.sleepCycles} | Last Active: ${new Date(profile.lastActive).toLocaleString()}\n\n`;
+    }
+  }
+
+  const overallSuccessRate = totalQueries > 0 ? 
+    Math.round((totalSuccessful / totalQueries) * 100) : 0;
+
+  report += `## Overall Performance:\n`;
+  report += `  Active Profiles: ${totalProfiles}\n`;
+  report += `  Total Queries: ${totalQueries}\n`;
+  report += `  Success Rate: ${overallSuccessRate}%\n`;
+  report += `  System Health: ${overallSuccessRate > 80 ? '🟢 EXCELLENT' : overallSuccessRate > 60 ? '🟡 GOOD' : '🔴 NEEDS ATTENTION'}\n\n`;
+
+  return report;
+}
+
+function generateAnalyticsReport(agentFilter?: string, timeRange: string = '24h'): string {
+  const now = Date.now();
+  const ranges = {
+    '1h': 60 * 60 * 1000,
+    '24h': 24 * 60 * 60 * 1000,
+    '7d': 7 * 24 * 60 * 60 * 1000
+  };
+  const cutoff = now - (ranges[timeRange as keyof typeof ranges] || ranges['24h']);
+
+  let report = `# 📊 xmem Analytics Report (${timeRange})\n\n`;
+
+  // Attention Patterns Analysis
+  const recentAttention = attentionHistory.filter(a => 
+    a.timestamp > cutoff && (!agentFilter || a.agent === agentFilter)
+  );
+
+  if (recentAttention.length > 0) {
+    const attentionCounts = recentAttention.reduce((acc, a) => {
+      acc[a.level] = (acc[a.level] || 0) + 1;
+      return acc;
+    }, {} as Record<string, number>);
+
+    report += `## Attention Patterns (${recentAttention.length} events):\n`;
+    for (const [level, count] of Object.entries(attentionCounts)) {
+      const pct = Math.round((count / recentAttention.length) * 100);
+      report += `  ${level}: ${count} events (${pct}%)\n`;
+    }
+    report += '\n';
+  }
+
+  // Engagement Analysis
+  report += `## User Engagement:\n`;
+  for (const [agentId, ctx] of conversationState.entries()) {
+    if (agentFilter && agentId !== agentFilter) continue;
+    
+    const profile = userProfiles.get(agentId);
+    if (!profile || profile.lastActive < cutoff) continue;
+
+    report += `  **${agentId}:**\n`;
+    report += `    Current Engagement: ${ctx.userEngagement}\n`;
+    report += `    Memory Queries: ${ctx.memoryQueryCount} in session\n`;
+    report += `    Dominant Topic: ${ctx.dominantTopic || 'none'}\n`;
+    report += `    Emotional Context: ${ctx.emotionalContext}\n\n`;
+  }
+
+  // Memory Operation Trends
+  const recentCacheOps = Array.from(memoryCache.entries()).filter(([key, cached]) => 
+    cached.timestamp > cutoff && (!agentFilter || key.startsWith(agentFilter + ':'))
+  );
+
+  report += `## Memory Operations:\n`;
+  report += `  Cache Operations: ${recentCacheOps.length}\n`;
+  
+  if (recentCacheOps.length > 0) {
+    const avgRetrievals = recentCacheOps.reduce((sum, [, cached]) => 
+      sum + (cached.retrievalCount || 0), 0) / recentCacheOps.length;
+    report += `  Avg Retrievals per Entry: ${avgRetrievals.toFixed(1)}\n`;
+  }
+
+  // Query Complexity Distribution
+  const complexities = Array.from(userProfiles.values())
+    .filter(p => !agentFilter || agentFilter === 'all' || p.lastActive > cutoff)
+    .map(p => p.averageQueryComplexity);
+
+  if (complexities.length > 0) {
+    const avgComplexity = complexities.reduce((sum, c) => sum + c, 0) / complexities.length;
+    report += `  Avg Query Complexity: ${avgComplexity.toFixed(2)}\n`;
+  }
+
+  return report;
+}
+
+function generateLiveMonitoring(agentFilter?: string, duration: number = 30): string {
+  let report = `# 🔴 LIVE Neural Monitoring (${duration}s)\n\n`;
+  
+  report += `## Current System State:\n`;
+  report += `- Working Memory States: ${workingMemoryState.size}\n`;
+  report += `- Active Conversations: ${conversationState.size}\n`;
+  report += `- Cache Entries: ${memoryCache.size}\n`;
+  report += `- User Profiles: ${userProfiles.size}\n`;
+  report += `- Memory Chunks: ${Array.from(memoryChunks.values()).reduce((sum, chunks) => sum + chunks.length, 0)}\n`;
+  report += `- Episodic Memories: ${Array.from(episodicMemories.values()).reduce((sum, eps) => sum + eps.length, 0)}\n\n`;
+
+  if (agentFilter) {
+    const wm = workingMemoryState.get(agentFilter);
+    const ctx = conversationState.get(agentFilter);
+    
+    if (wm) {
+      report += `## Live Working Memory (${agentFilter}):\n`;
+      report += `- Focus: [${wm.currentFocus.join(', ')}]\n`;
+      report += `- Cognitive Load: ${Math.round(wm.cognitiveLoad * 100)}%\n`;
+      report += `- Active Memories: ${wm.activeMemories.length}\n\n`;
+    }
+    
+    if (ctx) {
+      report += `## Live Context (${agentFilter}):\n`;
+      report += `- Attention: ${ctx.attentionLevel}\n`;
+      report += `- Emotion: ${ctx.emotionalContext}\n`;
+      report += `- Engagement: ${ctx.userEngagement}\n`;
+      report += `- Recent Topics: [${ctx.recentTopics.join(', ')}]\n\n`;
+    }
+  }
+
+  report += `*Monitoring started. Use memtap_monitor again to refresh.*\n`;
+  
+  return report;
+}
+
+function generateWorkingMemoryReport(agentFilter?: string): string {
+  let report = `# 🧠 Working Memory Analysis\n\n`;
+  
+  for (const [agentId, wm] of workingMemoryState.entries()) {
+    if (agentFilter && agentId !== agentFilter) continue;
+    
+    const age = Math.round((Date.now() - wm.lastUpdate) / 1000);
+    
+    report += `## Agent: ${agentId}\n`;
+    report += `**Current Focus:** [${wm.currentFocus.join(', ')}]\n`;
+    report += `**Attention Spotlight:** "${wm.attentionSpotlight}"\n`;
+    report += `**Cognitive Load:** ${Math.round(wm.cognitiveLoad * 100)}% ${'▓'.repeat(Math.round(wm.cognitiveLoad * 10))}${'░'.repeat(10 - Math.round(wm.cognitiveLoad * 10))}\n`;
+    report += `**Active Memories:** ${wm.activeMemories.length}\n`;
+    report += `**Last Update:** ${age}s ago\n\n`;
+    
+    if (wm.activeMemories.length > 0) {
+      report += `**Preloaded Memories:**\n`;
+      wm.activeMemories.slice(0, 3).forEach((mem, i) => {
+        report += `  ${i + 1}. [${mem.type}] ${mem.content?.substring(0, 60)}...\n`;
+      });
+      report += '\n';
+    }
+  }
+  
+  if (workingMemoryState.size === 0) {
+    report += `No active working memory states found.\n`;
+  }
+  
+  return report;
+}
+
+function generateAttentionReport(agentFilter?: string): string {
+  const recentAttention = attentionHistory
+    .filter(a => (!agentFilter || a.agent === agentFilter))
+    .slice(-20);
+  
+  let report = `# 👁️ Attention Pattern Analysis\n\n`;
+  
+  if (recentAttention.length === 0) {
+    return report + `No attention data available.\n`;
+  }
+  
+  // Attention distribution
+  const attentionCounts = recentAttention.reduce((acc, a) => {
+    acc[a.level] = (acc[a.level] || 0) + 1;
+    return acc;
+  }, {} as Record<string, number>);
+  
+  report += `## Recent Attention Distribution (${recentAttention.length} events):\n`;
+  for (const [level, count] of Object.entries(attentionCounts)) {
+    const pct = Math.round((count / recentAttention.length) * 100);
+    const bar = '█'.repeat(Math.round(pct / 5));
+    report += `**${level}:** ${count} (${pct}%) ${bar}\n`;
+  }
+  report += '\n';
+  
+  // Recent events
+  report += `## Recent Attention Events:\n`;
+  recentAttention.slice(-10).reverse().forEach((event, i) => {
+    const timeAgo = Math.round((Date.now() - event.timestamp) / 1000);
+    report += `${i + 1}. **${event.level}** - "${event.trigger}" (${timeAgo}s ago)\n`;
+  });
+  
+  return report;
+}
+
+function generateCacheReport(agentFilter?: string): string {
+  let report = `# 💾 Memory Cache Analysis\n\n`;
+  
+  const relevantCache = Array.from(memoryCache.entries()).filter(([key]) => 
+    !agentFilter || key.startsWith(agentFilter + ':')
+  );
+  
+  if (relevantCache.length === 0) {
+    return report + `No cache entries found.\n`;
+  }
+  
+  // Cache statistics
+  const totalRetrievals = relevantCache.reduce((sum, [, cached]) => sum + (cached.retrievalCount || 0), 0);
+  const avgAge = relevantCache.reduce((sum, [, cached]) => sum + (Date.now() - cached.timestamp), 0) / relevantCache.length / 1000;
+  const avgRetrievals = totalRetrievals / relevantCache.length;
+  
+  report += `## Cache Statistics:\n`;
+  report += `**Total Entries:** ${relevantCache.length}\n`;
+  report += `**Total Retrievals:** ${totalRetrievals}\n`;
+  report += `**Avg Retrievals/Entry:** ${avgRetrievals.toFixed(2)}\n`;
+  report += `**Avg Age:** ${Math.round(avgAge)}s\n`;
+  report += `**Hit Rate:** ${avgRetrievals > 1 ? '🟢 Good' : '🟡 Low'}\n\n`;
+  
+  // Top cached queries
+  const topCached = relevantCache
+    .sort(([, a], [, b]) => (b.retrievalCount || 0) - (a.retrievalCount || 0))
+    .slice(0, 5);
+  
+  report += `## Most Accessed Cache Entries:\n`;
+  topCached.forEach(([key, cached], i) => {
+    const query = cached.query.substring(0, 50);
+    const age = Math.round((Date.now() - cached.timestamp) / 1000);
+    report += `${i + 1}. "${query}..." (${cached.retrievalCount || 0} hits, ${age}s old)\n`;
+  });
+  
+  return report;
+}
+
+function generateConsolidationReport(agentFilter?: string): string {
+  let report = `# 🌙 Dream-Mode Consolidation Report\n\n`;
+  
+  // Memory chunks analysis
+  const relevantChunks = Array.from(memoryChunks.entries()).filter(([agentId]) => 
+    !agentFilter || agentId === agentFilter
+  );
+  
+  if (relevantChunks.length === 0) {
+    return report + `No consolidation data available.\n`;
+  }
+  
+  const allChunks = relevantChunks.flatMap(([, chunks]) => chunks);
+  const strongChunks = allChunks.filter(c => c.strength > 0.8);
+  const avgStrength = allChunks.reduce((sum, c) => sum + c.strength, 0) / allChunks.length;
+  
+  report += `## Consolidation Statistics:\n`;
+  report += `**Total Chunks:** ${allChunks.length}\n`;
+  report += `**Strong Chunks:** ${strongChunks.length} (${Math.round(strongChunks.length / allChunks.length * 100)}%)\n`;
+  report += `**Avg Strength:** ${avgStrength.toFixed(2)}\n`;
+  report += `**Consolidation Health:** ${avgStrength > 0.7 ? '🟢 Excellent' : avgStrength > 0.5 ? '🟡 Good' : '🔴 Poor'}\n\n`;
+  
+  // Top consolidated concepts
+  report += `## Top Consolidated Concepts:\n`;
+  strongChunks.slice(0, 5).forEach((chunk, i) => {
+    const age = Math.round((Date.now() - chunk.lastActivation) / (1000 * 60));
+    report += `${i + 1}. **${chunk.abstractConcept}** (strength: ${chunk.strength.toFixed(2)}, ${chunk.relatedMemories.length} memories, ${age}min ago)\n`;
+  });
+  
+  // Episodic consolidation
+  const episodicData = Array.from(episodicMemories.entries()).filter(([agentId]) => 
+    !agentFilter || agentId === agentFilter
+  );
+  
+  if (episodicData.length > 0) {
+    const allEpisodics = episodicData.flatMap(([, eps]) => eps);
+    const avgConsolidation = allEpisodics.reduce((sum, e) => sum + e.consolidationScore, 0) / allEpisodics.length;
+    
+    report += `\n## Episodic Memory Consolidation:\n`;
+    report += `**Total Episodes:** ${allEpisodics.length}\n`;
+    report += `**Avg Consolidation Score:** ${Math.round(avgConsolidation * 100)}%\n`;
+  }
+  
+  return report;
+}
+
+// ── Alert System & Dashboard Functions ───────────────────────────────────────
+
+interface Alert {
+  id: string;
+  severity: 'info' | 'warning' | 'critical';
+  message: string;
+  timestamp: number;
+  agent?: string;
+  metric?: string;
+  value?: number;
+  threshold?: number;
+}
+
+const activeAlerts: Alert[] = [];
+
+function performAnomalyDetection(minSeverity: string = 'warning'): string {
+  const now = Date.now();
+  let report = `# 🚨 Neural Anomaly Detection\n\n`;
+  let alertCount = 0;
+
+  // Check working memory overload
+  for (const [agentId, wm] of workingMemoryState.entries()) {
+    if (wm.cognitiveLoad > 0.9) {
+      const alert: Alert = {
+        id: `cognitive_overload_${agentId}`,
+        severity: 'warning',
+        message: `High cognitive load detected for ${agentId}`,
+        timestamp: now,
+        agent: agentId,
+        metric: 'cognitive_load',
+        value: wm.cognitiveLoad,
+        threshold: 0.9
+      };
+      addAlert(alert);
+      alertCount++;
+    }
+  }
+
+  // Check for memory cache bloat
+  if (memoryCache.size > 80) {
+    const alert: Alert = {
+      id: 'cache_bloat',
+      severity: 'warning',
+      message: 'Memory cache size approaching limit',
+      timestamp: now,
+      metric: 'cache_size',
+      value: memoryCache.size,
+      threshold: 80
+    };
+    addAlert(alert);
+    alertCount++;
+  }
+
+  // Check for inactive working memory states (memory leak detection)
+  const oneHourAgo = now - 60 * 60 * 1000;
+  for (const [agentId, wm] of workingMemoryState.entries()) {
+    if (wm.lastUpdate < oneHourAgo) {
+      const alert: Alert = {
+        id: `stale_wm_${agentId}`,
+        severity: 'info',
+        message: `Stale working memory state for ${agentId}`,
+        timestamp: now,
+        agent: agentId,
+        metric: 'last_update',
+        value: (now - wm.lastUpdate) / (1000 * 60), // minutes
+        threshold: 60
+      };
+      addAlert(alert);
+      alertCount++;
+    }
+  }
+
+  // Check attention pattern anomalies
+  const recentAttention = attentionHistory.filter(a => a.timestamp > now - 24 * 60 * 60 * 1000);
+  if (recentAttention.length > 0) {
+    const distractedCount = recentAttention.filter(a => a.level === 'distracted').length;
+    const distractedRatio = distractedCount / recentAttention.length;
+    
+    if (distractedRatio > 0.7) {
+      const alert: Alert = {
+        id: 'attention_degradation',
+        severity: 'warning',
+        message: 'High distraction rate detected across system',
+        timestamp: now,
+        metric: 'distracted_ratio',
+        value: distractedRatio,
+        threshold: 0.7
+      };
+      addAlert(alert);
+      alertCount++;
+    }
+  }
+
+  // Check user profile health
+  for (const [agentId, profile] of userProfiles.entries()) {
+    if (profile.totalQueries > 10) {
+      const successRate = profile.successfulRecalls / profile.totalQueries;
+      if (successRate < 0.6) {
+        const alert: Alert = {
+          id: `low_success_rate_${agentId}`,
+          severity: 'warning',
+          message: `Low memory recall success rate for ${agentId}`,
+          timestamp: now,
+          agent: agentId,
+          metric: 'success_rate',
+          value: successRate,
+          threshold: 0.6
+        };
+        addAlert(alert);
+        alertCount++;
+      }
+    }
+  }
+
+  // Filter alerts by severity
+  const filteredAlerts = activeAlerts.filter(a => {
+    const levels = { info: 0, warning: 1, critical: 2 };
+    return levels[a.severity] >= levels[minSeverity as keyof typeof levels];
+  });
+
+  report += `**Anomaly Detection Complete**\n`;
+  report += `- Total Checks: 5\n`;
+  report += `- New Alerts: ${alertCount}\n`;
+  report += `- Active Alerts (${minSeverity}+): ${filteredAlerts.length}\n\n`;
+
+  if (filteredAlerts.length > 0) {
+    report += `## Active Alerts:\n`;
+    filteredAlerts.slice(-10).forEach((alert, i) => {
+      const age = Math.round((now - alert.timestamp) / (1000 * 60));
+      const icon = alert.severity === 'critical' ? '🔴' : 
+                   alert.severity === 'warning' ? '🟡' : '🔵';
+      
+      report += `${i + 1}. ${icon} **${alert.severity.toUpperCase()}**: ${alert.message}\n`;
+      if (alert.value && alert.threshold) {
+        report += `   Value: ${alert.value.toFixed(2)} | Threshold: ${alert.threshold} | ${age}min ago\n`;
+      }
+      report += '\n';
+    });
+  } else {
+    report += `✅ **System Status: HEALTHY**\nNo anomalies detected at ${minSeverity} level or above.\n`;
+  }
+
+  return report;
+}
+
+function addAlert(alert: Alert) {
+  // Remove existing alert with same ID
+  const existingIndex = activeAlerts.findIndex(a => a.id === alert.id);
+  if (existingIndex >= 0) {
+    activeAlerts[existingIndex] = alert;
+  } else {
+    activeAlerts.push(alert);
+  }
+  
+  // Limit alert history
+  if (activeAlerts.length > 100) {
+    activeAlerts.splice(0, 50); // Keep most recent 50
+  }
+}
+
+function listActiveAlerts(minSeverity: string = 'warning'): string {
+  const levels = { info: 0, warning: 1, critical: 2 };
+  const filtered = activeAlerts.filter(a => 
+    levels[a.severity] >= levels[minSeverity as keyof typeof levels]
+  );
+
+  if (filtered.length === 0) {
+    return `No active alerts at ${minSeverity} level or above.`;
+  }
+
+  let report = `# 🚨 Active Alerts (${filtered.length})\n\n`;
+  
+  const now = Date.now();
+  filtered.slice(-20).reverse().forEach((alert, i) => {
+    const age = Math.round((now - alert.timestamp) / (1000 * 60));
+    const icon = alert.severity === 'critical' ? '🔴' : 
+                 alert.severity === 'warning' ? '🟡' : '🔵';
+    
+    report += `## ${i + 1}. ${icon} ${alert.severity.toUpperCase()}\n`;
+    report += `**Message:** ${alert.message}\n`;
+    report += `**Time:** ${age} minutes ago\n`;
+    if (alert.agent) report += `**Agent:** ${alert.agent}\n`;
+    if (alert.value && alert.threshold) {
+      report += `**Value:** ${alert.value.toFixed(2)} (threshold: ${alert.threshold})\n`;
+    }
+    report += '\n';
+  });
+
+  return report;
+}
+
+function clearAlerts() {
+  activeAlerts.length = 0;
+}
+
+function generateDashboard(view: string = 'overview', agentFilter?: string): string {
+  const now = Date.now();
+  let dashboard = `# 🧠 xmem Neural System Dashboard\n`;
+  dashboard += `*Updated: ${new Date().toLocaleString()}*\n\n`;
+
+  // System Health Overview
+  const totalProfiles = userProfiles.size;
+  const activeWM = workingMemoryState.size;
+  const activeConversations = conversationState.size;
+  const cacheSize = memoryCache.size;
+  const totalAlerts = activeAlerts.filter(a => a.severity !== 'info').length;
+
+  dashboard += `## 🚦 System Health\n`;
+  dashboard += `| Metric | Value | Status |\n`;
+  dashboard += `|--------|-------|--------|\n`;
+  dashboard += `| Active Users | ${totalProfiles} | ${totalProfiles > 0 ? '🟢' : '🟡'} |\n`;
+  dashboard += `| Working Memory | ${activeWM} | ${activeWM > 0 ? '🟢' : '🟡'} |\n`;
+  dashboard += `| Conversations | ${activeConversations} | ${activeConversations > 0 ? '🟢' : '🟡'} |\n`;
+  dashboard += `| Cache Size | ${cacheSize}/100 | ${cacheSize < 80 ? '🟢' : cacheSize < 95 ? '🟡' : '🔴'} |\n`;
+  dashboard += `| Alerts | ${totalAlerts} | ${totalAlerts === 0 ? '🟢' : totalAlerts < 5 ? '🟡' : '🔴'} |\n\n`;
+
+  // Performance Metrics
+  if (view !== 'compact') {
+    const totalQueries = Array.from(userProfiles.values()).reduce((sum, p) => sum + p.totalQueries, 0);
+    const successfulRecalls = Array.from(userProfiles.values()).reduce((sum, p) => sum + p.successfulRecalls, 0);
+    const overallSuccessRate = totalQueries > 0 ? (successfulRecalls / totalQueries) * 100 : 0;
+
+    dashboard += `## 📊 Performance Metrics\n`;
+    dashboard += `- **Total Queries:** ${totalQueries}\n`;
+    dashboard += `- **Success Rate:** ${overallSuccessRate.toFixed(1)}%\n`;
+    dashboard += `- **Cache Hit Rate:** ${cacheSize > 0 ? 'Available' : 'N/A'}\n`;
+    dashboard += `- **Memory Efficiency:** ${overallSuccessRate > 80 ? '🟢 Excellent' : overallSuccessRate > 60 ? '🟡 Good' : '🔴 Poor'}\n\n`;
+  }
+
+  // Neural Activity Summary
+  if (view === 'detailed') {
+    dashboard += `## 🧠 Neural Activity\n`;
+    
+    // Working Memory Summary
+    if (workingMemoryState.size > 0) {
+      const avgCognitiveLoad = Array.from(workingMemoryState.values())
+        .reduce((sum, wm) => sum + wm.cognitiveLoad, 0) / workingMemoryState.size;
+      
+      dashboard += `### Working Memory\n`;
+      dashboard += `- **Active States:** ${workingMemoryState.size}\n`;
+      dashboard += `- **Avg Cognitive Load:** ${Math.round(avgCognitiveLoad * 100)}%\n`;
+      
+      // Show individual agents if filtered
+      if (agentFilter) {
+        const wm = workingMemoryState.get(agentFilter);
+        if (wm) {
+          dashboard += `- **Focus (${agentFilter}):** [${wm.currentFocus.join(', ')}]\n`;
+          dashboard += `- **Spotlight:** "${wm.attentionSpotlight}"\n`;
+        }
+      }
+      dashboard += '\n';
+    }
+
+    // Attention Patterns
+    const recentAttention = attentionHistory.filter(a => 
+      a.timestamp > now - 60 * 60 * 1000 && (!agentFilter || a.agent === agentFilter)
+    );
+    
+    if (recentAttention.length > 0) {
+      const attentionCounts = recentAttention.reduce((acc, a) => {
+        acc[a.level] = (acc[a.level] || 0) + 1;
+        return acc;
+      }, {} as Record<string, number>);
+
+      dashboard += `### Attention Patterns (Last Hour)\n`;
+      for (const [level, count] of Object.entries(attentionCounts)) {
+        const pct = Math.round((count / recentAttention.length) * 100);
+        dashboard += `- **${level}:** ${count} (${pct}%)\n`;
+      }
+      dashboard += '\n';
+    }
+
+    // Memory Consolidation
+    const totalChunks = Array.from(memoryChunks.values()).reduce((sum, chunks) => sum + chunks.length, 0);
+    const totalEpisodics = Array.from(episodicMemories.values()).reduce((sum, eps) => sum + eps.length, 0);
+
+    dashboard += `### Memory Consolidation\n`;
+    dashboard += `- **Memory Chunks:** ${totalChunks}\n`;
+    dashboard += `- **Episodic Memories:** ${totalEpisodics}\n`;
+    dashboard += `- **Consolidation Status:** ${totalChunks > 0 ? '🟢 Active' : '🟡 Minimal'}\n\n`;
+  }
+
+  // Recent Alerts
+  const recentAlerts = activeAlerts.filter(a => a.timestamp > now - 60 * 60 * 1000);
+  if (recentAlerts.length > 0) {
+    dashboard += `## 🚨 Recent Alerts (${recentAlerts.length})\n`;
+    recentAlerts.slice(-3).forEach((alert, i) => {
+      const age = Math.round((now - alert.timestamp) / (1000 * 60));
+      const icon = alert.severity === 'critical' ? '🔴' : alert.severity === 'warning' ? '🟡' : '🔵';
+      dashboard += `${i + 1}. ${icon} ${alert.message} (${age}min ago)\n`;
+    });
+    dashboard += '\n';
+  }
+
+  // Quick Actions
+  dashboard += `## ⚡ Quick Actions\n`;
+  dashboard += `- \`memtap_monitor live\` - Real-time neural monitoring\n`;
+  dashboard += `- \`memtap_alerts check\` - Run anomaly detection\n`;
+  dashboard += `- \`memtap_health neural\` - Detailed neural system report\n`;
+  dashboard += `- \`memtap_maintenance run-all\` - Full system maintenance\n`;
+
+  return dashboard;
+}
+
+// ── Dream-Mode Consolidation Function ────────────────────────────────────────
+
+async function dreamModeConsolidation(cfg: MemTapConfig) {
+  try {
+    // Simulate sleep consolidation - strengthen important memories, weaken unused ones
+    for (const [agentId, chunks] of memoryChunks.entries()) {
+      
+      // Strengthen frequently accessed chunks
+      for (const chunk of chunks) {
+        if (chunk.lastActivation > Date.now() - 86400000) { // Active in last 24h
+          chunk.strength += FORGETTING_CURVE.consolidationBonus;
+        } else {
+          chunk.strength *= 0.98; // Slight decay for unused chunks
+        }
+      }
+      
+      // Remove very weak chunks (forgotten)
+      const activeChunks = chunks.filter(c => c.strength > 0.1);
+      memoryChunks.set(agentId, activeChunks);
+      
+      // Update consolidation scores for episodic memories
+      const episodics = episodicMemories.get(agentId) || [];
+      for (const episodic of episodics) {
+        episodic.consolidationScore = Math.min(1.0, 
+          episodic.consolidationScore + 
+          (episodic.emotionalIntensity * FORGETTING_CURVE.consolidationBonus)
+        );
+      }
+    }
+    
+    // Pattern recognition and abstraction (simplified)
+    await backgroundPatternRecognition(cfg);
+    
+    console.log('[memtap] Dream-mode consolidation completed');
+    
+  } catch (err: any) {
+    console.warn(`[memtap] Dream-mode consolidation failed: ${err.message}`);
+  }
+}
+
+// dreamModeWorkspaceRescan removed in v5.4.0 — replaced by captureWorkspaceMdFiles
+
+async function backgroundPatternRecognition(cfg: MemTapConfig) {
+  // Analyze patterns in memory access and create abstract connections
+  try {
+    // Find frequently co-accessed memories
+    const cachePatterns = new Map<string, string[]>();
+    
+    for (const [key, cached] of memoryCache.entries()) {
+      if (cached.retrievalCount > 3) { // Frequently accessed
+        const agent = key.split(':')[0];
+        const patterns = cachePatterns.get(agent) || [];
+        patterns.push(cached.query);
+        cachePatterns.set(agent, patterns);
+      }
+    }
+    
+    // Create abstract pattern memories (very simplified)
+    for (const [agent, patterns] of cachePatterns.entries()) {
+      if (patterns.length > 5) {
+        const abstractPattern = `Pattern detected: Frequent queries about ${extractCommonThemes(patterns)}`;
+        
+        // Store as a meta-memory
+        await bbFetch(cfg, `${baseUrl(cfg)}/memories`, {
+          method: 'POST',
+          body: JSON.stringify({
+            content: abstractPattern,
+            type: 'pattern',
+            agent: agent,
+            importance: 0.6,
+            tags: ['dream-extracted', 'pattern', 'meta-memory'],
+            source: 'plugin:dream-mode-pattern-recognition'
+          })
+        }).catch(() => {}); // Silent fail
+      }
+    }
+    
+  } catch { /* Pattern recognition failed - not critical */ }
+}
+
+function extractCommonThemes(queries: string[]): string {
+  const allText = queries.join(' ').toLowerCase();
+  
+  if (/memtap.*development/i.test(allText)) return 'xmem development patterns';
+  if (/business.*strategy/i.test(allText)) return 'business strategy concerns';
+  if (/infrastructure.*server/i.test(allText)) return 'infrastructure management';
+  
+  return 'general usage patterns';
+}
+
+async function neuralMaintenance() {
+  try {
+    const now = Date.now();
+    const oneDayAgo = now - 24 * 60 * 60 * 1000;
+    const oneWeekAgo = now - 7 * 24 * 60 * 60 * 1000;
+    
+    // Clean up old conversation state (older than 1 day)
+    for (const [agentId, context] of conversationState.entries()) {
+      if ((context.lastMemoryAccess || 0) < oneDayAgo) {
+        conversationState.delete(agentId);
+      }
+    }
+    
+    // Clean up old cache entries and update retrieval counts
+    for (const [key, cached] of memoryCache.entries()) {
+      if (cached.timestamp < oneDayAgo) {
+        memoryCache.delete(key);
+      }
+    }
+    
+    // Clean up old working memory states
+    for (const [agentId, wm] of workingMemoryState.entries()) {
+      if (wm.lastUpdate < oneDayAgo) {
+        workingMemoryState.delete(agentId);
+      }
+    }
+    
+    // Clean up old episodic memories (keep only last 30 days)
+    for (const [agentId, episodics] of episodicMemories.entries()) {
+      const recentEpisodics = episodics.filter(e => e.timestamp > oneWeekAgo);
+      episodicMemories.set(agentId, recentEpisodics);
+    }
+    
+    // Update user profiles sleep cycles (for consolidation tracking)
+    for (const [agentId, profile] of userProfiles.entries()) {
+      if (profile.lastActive < oneDayAgo) {
+        profile.sleepCycles++;
+      }
+    }
+    
+    // Clean up attention history
+    attentionHistory = attentionHistory.filter(a => a.timestamp > oneWeekAgo);
+    
+    console.log('[memtap] Neural maintenance completed');
+    
+  } catch (err: any) {
+    console.warn(`[memtap] Neural maintenance failed: ${err.message}`);
+  }
+}
+
+  // [v6.0] Removed: duplicate session_end performance-monitor hook.
+  // Stats can be retrieved on demand via memtap_health tool.
+
+  // ── Tool: memtap_alerts (Anomaly Detection & Alerting) ──────────────────────
+
+  // ── Tool: memtap_dashboard (Comprehensive System Overview) ─────────────────
+
+  // ── Tool: memtap_outcome (Agent Learning Loop) ──────────────────────────────
+
+  // ── Tool: memtap_infer (Inference Engine) ─────────────────────────────────
+
+  // ── Tool: Memory Intent Management ──────────────────────────────────────────
+
+  api.registerTool({
+    name: 'memtap_intent',
+    description:
+      'Configure automatic memory intent detection patterns. ' +
+      'Manage patterns that detect when users want the agent to remember something. ' +
+      'Detected intents are automatically captured with high priority.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'add', 'remove', 'stats'],
+          description: 'Action to perform: list patterns, add new pattern, remove pattern, or view statistics',
+        },
+        pattern: {
+          type: 'string',
+          description: 'Regex pattern string (for add action)',
+        },
+        type: {
+          type: 'string',
+          enum: ['explicit', 'preference', 'fact', 'instruction'],
+          description: 'Intent type for the pattern (for add action)',
+        },
+        description: {
+          type: 'string',
+          description: 'Human-readable description of the pattern (for add action)',
+        },
+        id: {
+          type: 'number',
+          description: 'Pattern ID to remove (for remove action)',
+        },
+      },
+      required: ['action'],
+    },
+    async execute(_id: string, params: { action: string; pattern?: string; type?: string; description?: string; id?: number }) {
+      try {
+        switch (params.action) {
+          case 'list':
+            let output = 'Memory Intent Detection Patterns\n\n';
+
+            output += 'Default Patterns (builtin):\n';
+            DEFAULT_MEMORY_PATTERNS.forEach((p, i) => {
+              output += `${i + 1}. [${p.type}] ${p.regex.source}\n   ${p.description}\n\n`;
+            });
+
+            if (customMemoryPatterns.length > 0) {
+              output += 'Custom Patterns:\n';
+              customMemoryPatterns.forEach((p, i) => {
+                output += `${DEFAULT_MEMORY_PATTERNS.length + i + 1}. [${p.type}] ${p.regex.source}\n   ${p.description}\n\n`;
+              });
+            } else {
+              output += 'No custom patterns defined.\n';
+            }
+
+            output += `Total patterns: ${DEFAULT_MEMORY_PATTERNS.length + customMemoryPatterns.length}`;
+            return { content: [{ type: 'text', text: output }] };
+
+          case 'add':
+            if (!params.pattern || !params.type || !params.description) {
+              return {
+                content: [{ type: 'text', text: 'Error: pattern, type, and description are required for add action.' }],
+                isError: true,
+              };
+            }
+
+            try {
+              const regex = new RegExp(params.pattern, 'i');
+              const newPattern: MemoryIntentPattern = {
+                regex,
+                type: params.type as any,
+                description: params.description,
+              };
+
+              customMemoryPatterns.push(newPattern);
+              return {
+                content: [{ type: 'text', text: `Added custom memory intent pattern:\n[${params.type}] ${params.pattern}\n${params.description}` }],
+              };
+            } catch (err: any) {
+              return {
+                content: [{ type: 'text', text: `Error: Invalid regex pattern: ${err.message}` }],
+                isError: true,
+              };
+            }
+
+          case 'remove':
+            if (typeof params.id !== 'number') {
+              return {
+                content: [{ type: 'text', text: 'Error: id is required for remove action.' }],
+                isError: true,
+              };
+            }
+
+            const index = params.id - 1;
+            if (index < DEFAULT_MEMORY_PATTERNS.length) {
+              return {
+                content: [{ type: 'text', text: 'Error: Cannot remove default patterns. Only custom patterns can be removed.' }],
+                isError: true,
+              };
+            }
+
+            const customIndex = index - DEFAULT_MEMORY_PATTERNS.length;
+            if (customIndex < 0 || customIndex >= customMemoryPatterns.length) {
+              return {
+                content: [{ type: 'text', text: 'Error: Invalid pattern ID.' }],
+                isError: true,
+              };
+            }
+
+            const removed = customMemoryPatterns.splice(customIndex, 1)[0];
+            return {
+              content: [{ type: 'text', text: `Removed pattern: [${removed.type}] ${removed.description}` }],
+            };
+
+          case 'stats':
+            let statsOutput = 'Memory Intent Detection Statistics\n\n';
+
+            if (memoryIntentStats.size === 0) {
+              statsOutput += 'No memory intents have been detected yet.';
+            } else {
+              const sorted = Array.from(memoryIntentStats.entries())
+                .sort((a, b) => b[1].count - a[1].count);
+
+              sorted.forEach(([pattern, stats]) => {
+                const lastTriggered = new Date(stats.lastTriggered).toLocaleString();
+                statsOutput += `${pattern}:\n`;
+                statsOutput += `  Triggered: ${stats.count} times\n`;
+                statsOutput += `  Last triggered: ${lastTriggered}\n\n`;
+              });
+
+              const totalTriggers = Array.from(memoryIntentStats.values())
+                .reduce((sum, stats) => sum + stats.count, 0);
+              statsOutput += `Total intent detections: ${totalTriggers}`;
+            }
+
+            return { content: [{ type: 'text', text: statsOutput }] };
+
+          default:
+            return {
+              content: [{ type: 'text', text: 'Error: Invalid action. Use list, add, remove, or stats.' }],
+              isError: true,
+            };
+        }
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `Memory intent tool error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  logger.info?.('[memtap] Plugin v6.0.0 "The Cleanup" registered: 11 tools + 4 hooks (capture, onboard, dream, recall)') ??
+    console.log('[memtap] Plugin v6.0.0 "The Cleanup" registered: 11 tools + 4 hooks (capture, onboard, dream, recall)');
+
+  // Test memory intent detection on startup
+  const testMessages = [
+    'merk dir das ich JavaScript mag',
+    'remember that I prefer coffee over tea',
+    'meine Adresse ist Musterstraße 123',
+    'ab jetzt immer TypeScript verwenden',
+    'das ist nur normaler text'
+  ];
+
+  if (getConfig(api).debug) {
+    console.log('[memtap] Testing memory intent detection:');
+    testMessages.forEach(msg => {
+      const result = detectMemoryIntent(msg);
+      console.log(`  "${msg}" → ${result.hasIntent ? `${result.intentType} (${result.matchedPattern})` : 'no intent'}`);
+    });
+  }
+
+  // ── OpenClaw Standard Memory Tool Aliases ──────────────────────────────────
+  // OpenClaw expects memory_recall, memory_store, memory_forget for the memory slot.
+  // These alias tools delegate to the existing memtap tools for compatibility.
+
+  api.registerTool({
+    name: 'memory_recall',
+    description: 'Search memories in the xmem knowledge graph. Alias for memtap_recall.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search query' },
+        limit: { type: 'number', description: 'Max results (default 10)' },
+      },
+      required: ['query'],
+    },
+    async execute(_id: string, params: any) {
+      const cfg = getConfig(api);
+      try {
+        const res = await bbFetch(cfg, `${baseUrl(cfg)}/recall?q=${encodeURIComponent(params.query)}&limit=${params.limit || 10}&agent=${agentId(cfg, api)}`);
+        const data = await res.json();
+        return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `Recall failed: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  api.registerTool({
+    name: 'memory_store',
+    description: 'Store a memory in the xmem knowledge graph. Alias for memtap_remember.',
+    parameters: {
+      type: 'object',
+      properties: {
+        content: { type: 'string', description: 'Memory content to store' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Tags' },
+      },
+      required: ['content'],
+    },
+    async execute(_id: string, params: any) {
+      const cfg = getConfig(api);
+      try {
+        const res = await bbFetch(cfg, `${baseUrl(cfg)}/memories`, {
+          method: 'POST',
+          body: JSON.stringify({
+            content: params.content,
+            agent: agentId(cfg, api),
+            type: 'fact',
+            importance: 0.7,
+            tags: params.tags || [],
+            source: 'plugin:memory_store',
+          }),
+        });
+        const data = await res.json();
+        return { content: [{ type: 'text', text: `Memory stored: ${data.id || data._key || 'OK'}` }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `Store failed: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  api.registerTool({
+    name: 'memory_forget',
+    description: 'Delete a memory from the xmem knowledge graph.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Memory ID to delete' },
+      },
+      required: ['id'],
+    },
+    async execute(_id: string, params: any) {
+      const cfg = getConfig(api);
+      try {
+        await bbFetch(cfg, `${baseUrl(cfg)}/memories/${params.id}`, { method: 'DELETE' });
+        return { content: [{ type: 'text', text: `Memory ${params.id} deleted.` }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `Delete failed: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  api.registerTool({
+    name: 'memory_search',
+    description: 'Search memories by query. Alias for memory_recall.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search query' },
+        limit: { type: 'number', description: 'Max results' },
+      },
+      required: ['query'],
+    },
+    async execute(_id: string, params: any) {
+      const cfg = getConfig(api);
+      try {
+        const res = await bbFetch(cfg, `${baseUrl(cfg)}/recall?q=${encodeURIComponent(params.query)}&limit=${params.limit || 10}&agent=${agentId(cfg, api)}`);
+        const data = await res.json();
+        return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `Search failed: ${err.message}` }], isError: true };
+      }
+    },
+  });
+  }
+});
