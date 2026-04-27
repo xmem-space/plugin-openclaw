@@ -1,6 +1,6 @@
 {
-  "name": "@xmem-space/openclaw-plugin",
-  "version": "6.0.0",
+  "name": "@xmem.space/openclaw-plugin",
+  "version": "6.1.0",
   "description": "OpenClaw collector plugin for xmem \u2014 graph-based long-term memory for AI agents. Provides 11 tools, auto-capture hooks, onboarding, and dream mode.",
   "keywords": [
     "openclaw",
