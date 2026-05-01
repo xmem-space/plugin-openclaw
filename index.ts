@@ -1,6 +1,7 @@
 /**
  * xmem — Graph-based Long-Term Memory Plugin for OpenClaw
- * v6.0.0 "The Cleanup" — single canonical capture path, duplicate hooks removed
+ * v7.3.0 "Deep Capture" — full workspace ingestion (all relevant files, 4 levels
+ *                         deep), periodic re-scan every 2h, multi-agent aware.
  *
  * Tools:
  *  - memtap_scan          — workspace file scanner (action: workspace|ingest|ingest-all|status|diff)
@@ -38,10 +39,24 @@ import * as path from 'path';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+// [v7.2] Per-agent Space/Key override for Multi-Agent-on-one-Instance setups.
+//   agents: {
+//     "memtap":      { "apiKey": "mt_live_AAA...", "serverUrl": "https://..." },
+//     "psiclips":    { "apiKey": "mt_live_BBB..." },
+//     "content-bot": { "apiKey": "mt_live_CCC..." }
+//   }
+// If no per-agent entry exists, plugin falls back to top-level apiKey/serverUrl.
+interface MemTapAgentOverride {
+  apiKey?: string;
+  serverUrl?: string;
+}
+
 interface MemTapConfig {
   serverUrl?: string;
   apiKey?: string;
   agentId?: string;
+  /** v7.2 — per-agent overrides (apiKey/serverUrl). Key = agentId from openclaw.json agents.list[].id */
+  agents?: Record<string, MemTapAgentOverride>;
   autoCapture?: boolean;
   captureEnabled?: boolean;
   captureMinLength?: number;
@@ -67,29 +82,79 @@ function getConfig(api: any): MemTapConfig {
   return entries.memtap?.config ?? {};
 }
 
+/**
+ * [v7.2] Resolve effective config for a specific agent. Falls back to base config.
+ * @param cfg Base plugin config
+ * @param resolvedAgentId The agent id we're currently acting for (from event.context or config)
+ */
+function resolveConfigForAgent(cfg: MemTapConfig, resolvedAgentId: string): MemTapConfig {
+  const override = cfg.agents?.[resolvedAgentId];
+  if (!override) return cfg;
+  return {
+    ...cfg,
+    apiKey: override.apiKey ?? cfg.apiKey,
+    serverUrl: override.serverUrl ?? cfg.serverUrl,
+  };
+}
+
 function baseUrl(cfg: MemTapConfig): string {
   const url = (cfg.serverUrl || 'https://api.xmem.space').replace(/\/$/, '');
   // Ensure /v1 prefix for production API
   return url.endsWith('/v1') ? url : `${url}/v1`;
 }
 
+/**
+ * [v7.2] Static agent id from config. Use `resolveAgentId(event, cfg, api)` in hook handlers
+ * to honor the dynamic agentId supplied by OpenClaw per event.
+ */
 function agentId(cfg: MemTapConfig, api: any): string {
   return cfg.agentId || api.config?.agents?.defaults?.id || 'main';
 }
 
+/**
+ * [v7.2] Resolve the active agent id for a given hook event.
+ * Priority:
+ *   1. event.context.agentId (OpenClaw passes this in every hook)
+ *   2. event.agentId (some hooks expose it at top level)
+ *   3. Fallback to static config (backward compatible)
+ */
+function resolveAgentId(event: any, cfg: MemTapConfig, api: any): string {
+  const fromCtx = event?.context?.agentId;
+  if (typeof fromCtx === 'string' && fromCtx.length > 0) return fromCtx;
+  const fromEvt = event?.agentId;
+  if (typeof fromEvt === 'string' && fromEvt.length > 0) return fromEvt;
+  return agentId(cfg, api);
+}
+
 async function bbFetch(cfg: MemTapConfig, url: string, opts: RequestInit = {}): Promise<any> {
   const headers: any = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
-  
+
   // Add API key authentication if available
   if (cfg.apiKey) {
     headers['Authorization'] = `Bearer ${cfg.apiKey}`;
   }
-  
-  const res = await fetch(url, {
-    ...opts,
-    headers,
-  });
-  
+
+  // Timeout after 30 seconds to avoid hanging on unreachable servers
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30_000);
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...opts,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err: any) {
+    clearTimeout(timeout);
+    if (err.name === 'AbortError') {
+      throw new Error(`xmem API request timed out after 30s: ${url}`);
+    }
+    throw new Error(`xmem API unreachable (${err.message}). Check serverUrl and network connectivity.`);
+  } finally {
+    clearTimeout(timeout);
+  }
+
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     if (res.status === 401) {
@@ -237,13 +302,63 @@ function containsSecrets(content: string): boolean {
   return SECRET_CONTENT_PATTERNS.some((re) => re.test(content));
 }
 
-function collectWorkspaceMdFiles(rootPath: string, maxDepth = 2): string[] {
+// [v7.3] Deep Capture — all files an OpenClaw instance produces, not just .md.
+// Extensions the plugin considers worth ingesting. Binary + huge-repo files are
+// excluded by dir-skiplist + size cap + extension allowlist.
+const CAPTURE_EXTENSIONS = new Set([
+  // Docs & notes
+  '.md', '.markdown', '.txt', '.rst', '.org', '.adoc',
+  // Config & data
+  '.json', '.jsonc', '.json5', '.yaml', '.yml', '.toml', '.ini', '.env.example', '.conf',
+  // Code
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
+  '.py', '.go', '.rs', '.java', '.kt', '.swift', '.rb', '.php', '.cs',
+  '.c', '.h', '.cpp', '.hpp', '.sh', '.bash', '.zsh', '.fish',
+  '.sql', '.graphql', '.proto',
+  // Web
+  '.html', '.htm', '.xml', '.svg', '.vue', '.svelte', '.astro',
+  '.css', '.scss', '.sass', '.less',
+  // Infra
+  '.dockerfile', '.tf', '.tfvars', '.hcl',
+  // Data
+  '.csv', '.tsv',
+  // OpenClaw/xmem specific
+  '.plugin.json', '.openclaw.json',
+]);
+
+// Special filenames without traditional extensions
+const CAPTURE_FILENAMES = new Set([
+  'Dockerfile', 'Makefile', 'Rakefile', 'Gemfile', 'Procfile', 'Pipfile',
+  'CHANGELOG', 'README', 'LICENSE', 'CONTRIBUTING', 'AUTHORS', 'NOTICE',
+  'openclaw.json', 'package.json', 'tsconfig.json', 'pyproject.toml',
+  'go.mod', 'go.sum', 'Cargo.toml', 'requirements.txt',
+  '.gitignore', '.dockerignore', '.editorconfig',
+]);
+
+function isCaptureFile(name: string): boolean {
+  if (CAPTURE_FILENAMES.has(name)) return true;
+  const lower = name.toLowerCase();
+  // Exact dotfiles with no extension logic
+  if (CAPTURE_FILENAMES.has(lower)) return true;
+  // Extension check
+  const ext = path.extname(lower);
+  if (ext && CAPTURE_EXTENSIONS.has(ext)) return true;
+  // Compound extensions like .plugin.json, .openclaw.json
+  if (lower.endsWith('.plugin.json') || lower.endsWith('.openclaw.json')) return true;
+  return false;
+}
+
+/** [v7.3] Collect all capturable files in workspace (not just .md). */
+function collectWorkspaceFiles(rootPath: string, maxDepth = 4): string[] {
   const results: string[] = [];
   const seen = new Set<string>();
   const skipDirs = new Set([
-    'node_modules', '.git', '.openclaw', 'dist', 'build', '.next', 'coverage', '.cache',
+    'node_modules', '.git', '.openclaw', 'dist', 'build', 'out', '.next', '.nuxt',
+    'coverage', '.cache', '.parcel-cache', '.turbo', '.vite', '.svelte-kit',
+    'target', 'vendor', '__pycache__', '.pytest_cache', '.mypy_cache', '.tox',
+    'venv', '.venv', 'env', '.env',
     // Sensitive directory names — never descend.
-    'secrets', 'credentials', '.ssh', '.gnupg',
+    'secrets', 'credentials', '.ssh', '.gnupg', '.aws', '.kube',
   ]);
 
   function walk(dir: string, depth: number) {
@@ -259,13 +374,19 @@ function collectWorkspaceMdFiles(rootPath: string, maxDepth = 2): string[] {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (skipDirs.has(entry.name)) continue;
+        if (entry.name.startsWith('.') && entry.name !== '.openclaw' && depth > 0) continue;
         walk(full, depth + 1);
         continue;
       }
       if (!entry.isFile()) continue;
-      if (!entry.name.toLowerCase().endsWith('.md')) continue;
-      if (isSensitiveFilename(entry.name)) continue; // [v6.0] hard skip sensitive filenames
+      if (!isCaptureFile(entry.name)) continue;
+      if (isSensitiveFilename(entry.name)) continue;
       if (seen.has(full)) continue;
+      // Size check — skip files > 512KB inline (they can still come via /attachments)
+      try {
+        const stat = fs.statSync(full);
+        if (stat.size > 512 * 1024) continue;
+      } catch { continue; }
       seen.add(full);
       results.push(full);
     }
@@ -275,43 +396,176 @@ function collectWorkspaceMdFiles(rootPath: string, maxDepth = 2): string[] {
   return results;
 }
 
-/** Scan workspace .md files and send via /capture API */
-async function captureWorkspaceMdFiles(cfg: MemTapConfig, agent: string, workspacePath?: string): Promise<number> {
+/** @deprecated use collectWorkspaceFiles. Kept for back-compat. */
+function collectWorkspaceMdFiles(rootPath: string, maxDepth = 2): string[] {
+  return collectWorkspaceFiles(rootPath, maxDepth).filter(f => f.toLowerCase().endsWith('.md'));
+}
+
+/** [v7.3] Detect mime type from filename (very rough, enough for xmem server). */
+function detectMimeType(filename: string): string {
+  const lower = filename.toLowerCase();
+  const base = path.basename(lower);
+  if (base === 'dockerfile') return 'text/x-dockerfile';
+  if (base === 'makefile') return 'text/x-makefile';
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown';
+  if (lower.endsWith('.json') || lower.endsWith('.jsonc') || lower.endsWith('.json5')) return 'application/json';
+  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) return 'application/yaml';
+  if (lower.endsWith('.toml')) return 'application/toml';
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html';
+  if (lower.endsWith('.xml') || lower.endsWith('.svg')) return 'application/xml';
+  if (lower.endsWith('.csv')) return 'text/csv';
+  if (lower.endsWith('.tsv')) return 'text/tab-separated-values';
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return 'text/typescript';
+  if (lower.endsWith('.js') || lower.endsWith('.jsx') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'text/javascript';
+  if (lower.endsWith('.py')) return 'text/x-python';
+  if (lower.endsWith('.go')) return 'text/x-go';
+  if (lower.endsWith('.rs')) return 'text/x-rust';
+  if (lower.endsWith('.java')) return 'text/x-java';
+  if (lower.endsWith('.rb')) return 'text/x-ruby';
+  if (lower.endsWith('.php')) return 'text/x-php';
+  if (lower.endsWith('.sh') || lower.endsWith('.bash') || lower.endsWith('.zsh')) return 'text/x-shellscript';
+  if (lower.endsWith('.sql')) return 'application/sql';
+  if (lower.endsWith('.css')) return 'text/css';
+  if (lower.endsWith('.scss') || lower.endsWith('.sass') || lower.endsWith('.less')) return 'text/css';
+  if (lower.endsWith('.tf') || lower.endsWith('.tfvars') || lower.endsWith('.hcl')) return 'text/x-hcl';
+  if (lower.endsWith('.graphql')) return 'application/graphql';
+  if (lower.endsWith('.proto')) return 'text/x-protobuf';
+  return 'text/plain';
+}
+
+/** Classify a file so captures get useful tags + channel labels. */
+function classifyFile(filename: string): { kind: string; tags: string[] } {
+  const lower = path.basename(filename).toLowerCase();
+  const ext = path.extname(lower);
+  if (lower.endsWith('.md') || lower.endsWith('.markdown') || lower === 'readme' || lower === 'readme.md' || lower.startsWith('readme.')) {
+    return { kind: 'doc', tags: ['doc', 'markdown'] };
+  }
+  if (['.json', '.jsonc', '.json5', '.yaml', '.yml', '.toml', '.ini', '.conf', '.hcl', '.tf', '.tfvars'].includes(ext) ||
+      ['openclaw.json', 'package.json', 'tsconfig.json', 'pyproject.toml', 'cargo.toml', 'go.mod', 'go.sum', 'requirements.txt', 'gemfile', 'pipfile'].includes(lower)) {
+    return { kind: 'config', tags: ['config'] };
+  }
+  if (['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java', '.kt', '.swift', '.rb', '.php', '.cs', '.c', '.h', '.cpp', '.hpp', '.sh', '.bash', '.zsh', '.fish', '.sql', '.graphql', '.proto', '.vue', '.svelte', '.astro'].includes(ext)) {
+    return { kind: 'code', tags: ['code'] };
+  }
+  if (['.html', '.htm', '.xml', '.svg', '.css', '.scss', '.sass', '.less'].includes(ext)) {
+    return { kind: 'web', tags: ['web'] };
+  }
+  if (['.csv', '.tsv'].includes(ext)) {
+    return { kind: 'data', tags: ['data'] };
+  }
+  if (lower === 'dockerfile' || lower === 'makefile' || lower === 'rakefile' || lower === 'gemfile' || lower === 'procfile') {
+    return { kind: 'infra', tags: ['infra'] };
+  }
+  if (ext === '.dockerfile' || lower.endsWith('.env.example')) {
+    return { kind: 'infra', tags: ['infra'] };
+  }
+  return { kind: 'doc', tags: ['text'] };
+}
+
+/**
+ * [v7.3] Deep workspace capture — all relevant files, not just .md.
+ * Drop-in replacement for captureWorkspaceMdFiles (kept as alias below).
+ */
+async function captureWorkspaceFiles(cfg: MemTapConfig, agent: string, workspacePath?: string): Promise<{ captured: number; skipped: number; errors: number }> {
   const cwd = workspacePath || process.cwd();
-  let captured = 0;
+  const stats = { captured: 0, skipped: 0, errors: 0 };
   try {
-    const mdFiles = collectWorkspaceMdFiles(cwd, 2);
-    for (const fullPath of mdFiles) {
+    const files = collectWorkspaceFiles(cwd, 4);
+    if (cfg.debug) console.log(`[memtap] deep-scan: found ${files.length} files in ${cwd}`);
+
+    for (const fullPath of files) {
       try {
         const content = fs.readFileSync(fullPath, 'utf-8');
-        if (content.length < 20) continue; // skip tiny files
+        if (content.length < 20) { stats.skipped++; continue; }
         if (containsSecrets(content)) {
-          if (cfg.debug) console.warn(`[memtap] Skipping ${fullPath} — secret-like content detected`);
+          if (cfg.debug) console.warn(`[memtap] skip ${fullPath} — secret-like content`);
+          stats.skipped++;
           continue;
         }
         const relativeName = path.relative(cwd, fullPath) || path.basename(fullPath);
-        // [v6.0] Use the proper /capture payload shape (agent + conversation)
-        // that the server pipeline expects, instead of the legacy flat shape.
-        await bbFetch(cfg, `${baseUrl(cfg)}/capture`, {
-          method: 'POST',
-          body: JSON.stringify({
-            agent,
-            conversation: {
-              assistantMessage: `Workspace document "${relativeName}":\n\n${content}`,
-              context: {
-                channel: 'workspace-md',
-                timestamp: new Date().toISOString(),
-                conversationId: `workspace:${relativeName}`,
-              },
-            },
-            options: { maxMemories: 15 },
-          }),
-        });
-        captured++;
-      } catch { /* skip unreadable files */ }
+        const classification = classifyFile(relativeName);
+        const mimeType = detectMimeType(relativeName);
+
+        // 1) /v1/artifacts — chunked, embedded, RAG-searchable
+        try {
+          await bbFetch(cfg, `${baseUrl(cfg)}/artifacts`, {
+            method: 'POST',
+            body: JSON.stringify({
+              agent,
+              path: fullPath,
+              content,
+              type: classification.kind,
+              tool: 'plugin:deep-scan',
+            }),
+          });
+        } catch (e: any) {
+          if (cfg.debug) console.warn(`[memtap] artifact failed ${relativeName}: ${e.message}`);
+        }
+
+        // 2) /v1/attachments — raw blob (SHA-256 dedup, 409 on unchanged)
+        try {
+          const buf = Buffer.from(content, 'utf-8');
+          if (buf.length <= 5 * 1024 * 1024) {
+            await bbFetch(cfg, `${baseUrl(cfg)}/attachments`, {
+              method: 'POST',
+              body: JSON.stringify({
+                agent,
+                filename: relativeName,
+                mimetype: mimeType,
+                data_base64: buf.toString('base64'),
+                description: `Workspace ${classification.kind}: ${relativeName}`,
+                tags: ['workspace', 'auto-capture', ...classification.tags],
+              }),
+            });
+          }
+        } catch (e: any) {
+          const msg = String(e?.message || '');
+          if (cfg.debug && !msg.includes('409') && !msg.toLowerCase().includes('duplicate')) {
+            console.warn(`[memtap] attachment failed ${relativeName}: ${msg}`);
+          }
+        }
+
+        // 3) /v1/capture — LLM-extract semantic memories into graph.
+        //    Only for doc/config/infra (code is captured via artifacts+attachments;
+        //    LLM extraction over code is too noisy and burns tokens).
+        if (classification.kind === 'doc' || classification.kind === 'config' || classification.kind === 'infra') {
+          try {
+            await bbFetch(cfg, `${baseUrl(cfg)}/capture`, {
+              method: 'POST',
+              body: JSON.stringify({
+                agent,
+                conversation: {
+                  assistantMessage: `Workspace ${classification.kind} "${relativeName}":\n\n${content}`,
+                  context: {
+                    channel: `workspace-${classification.kind}`,
+                    timestamp: new Date().toISOString(),
+                    conversationId: `workspace:${relativeName}`,
+                    filename: relativeName,
+                  },
+                },
+                options: { maxMemories: 15 },
+              }),
+            });
+          } catch { /* non-fatal */ }
+        }
+
+        stats.captured++;
+      } catch (e: any) {
+        stats.errors++;
+        if (cfg.debug) console.warn(`[memtap] deep-scan read failed for ${fullPath}: ${e?.message || e}`);
+      }
+    }
+    if (cfg.debug) {
+      console.log(`[memtap] deep-scan complete: ${stats.captured} captured, ${stats.skipped} skipped, ${stats.errors} errors`);
     }
   } catch { /* cwd not readable */ }
-  return captured;
+  return stats;
+}
+
+/** @deprecated v7.3 — use captureWorkspaceFiles. Keeps same call signature returning count. */
+async function captureWorkspaceMdFiles(cfg: MemTapConfig, agent: string, workspacePath?: string): Promise<number> {
+  const r = await captureWorkspaceFiles(cfg, agent, workspacePath);
+  return r.captured;
 }
 
 // ── Memory types ─────────────────────────────────────────────────────────────
@@ -357,6 +611,47 @@ const DEFAULT_MEMORY_PATTERNS: MemoryIntentPattern[] = [
 // Runtime pattern management
 let customMemoryPatterns: MemoryIntentPattern[] = [];
 let memoryIntentStats = new Map<string, { count: number; lastTriggered: number }>();
+
+// ── System Noise Filter (v6.1) ──────────────────────────────────────────────
+// These messages are NOT real conversation and must be filtered out before
+// they reach the capture buffer. Cron-job announcements, heartbeats, status
+// pings, and scheduler artefacts must never become memories.
+
+const SYSTEM_NOISE_PATTERNS: RegExp[] = [
+  // Cron / scheduled task firings
+  /^Cron\s+(?:Job|Task)\s/i,
+  /^Scheduled\s+(?:job|task)\s/i,
+  /\bcron\s+(?:gestartet|started|triggered|fired)\b/i,
+  /\b(?:gestartet|started)\s+um\s+\d{2}:\d{2}\s*UTC/i,    // "... gestartet um 10:02 UTC"
+  /^FR\s+TikTok\s+Warm/i,                                  // legacy psiClips cron name
+  /^TikTok\s+Daily\s+Upload/i,
+  // Heartbeat / system poll noise
+  /^HEARTBEAT(_OK)?$/,
+  /^heartbeat\s*(check|poll|tick)\b/i,
+  // OpenClaw runtime artefacts
+  /^Runtime[- ]generated\s+completion\s+event/i,
+  /^System\s+\(untrusted\):\s+\[/,                          // injected system meta
+  // Onboarding / status markers (machine-generated, not memory-worthy)
+  /^Onboarded\s+on\s+\d{4}-\d{2}-\d{2}T/i,
+  /^Auto-onboarding\s+(complete|failed)/i,
+  /captured\s+\d+\s+workspace\s+\.md\s+files/i,
+];
+
+function isSystemNoise(content: string, ctx?: any): boolean {
+  // Channel-based: scheduler/cron events have a specific channel
+  const channel = ctx?.channelId || ctx?.channel || '';
+  if (typeof channel === 'string' && /^(?:scheduler|cron|system|heartbeat)/i.test(channel)) {
+    return true;
+  }
+  // From-field: many scheduler events come from a 'cron' or 'system' sender
+  const from = ctx?.from || ctx?.senderId || '';
+  if (typeof from === 'string' && /^(?:cron|scheduler|system)/i.test(from)) {
+    return true;
+  }
+  // Pattern-based content match
+  const trimmed = content.trim();
+  return SYSTEM_NOISE_PATTERNS.some(re => re.test(trimmed));
+}
 
 function detectMemoryIntent(message: string): {
   hasIntent: boolean;
@@ -961,32 +1256,24 @@ export default definePluginEntry({
         const tracker = getWorkspaceFileTracker(currentAgentId);
 
         switch (params.action) {
-          case 'workspace':
-            // This tool can't directly access filesystem
-            // Instead, provide instructions for the agent to scan workspace
+          case 'workspace': {
+            // [v7.3] Real deep scan — no more "agent must provide files" stub.
+            const workspaceRoot = api?.context?.workspace || process.cwd();
+            const result = await captureWorkspaceFiles(cfg, currentAgentId, workspaceRoot);
             return {
               content: [{
                 type: 'text',
-                text: `📁 Workspace File Scanner
-
-This tool requires the agent to manually provide file contents. To scan workspace .md files:
-
-1. Use your file access to list .md files in the workspace
-2. Read each file (SOUL.md, MEMORY.md, AGENTS.md, USER.md, IDENTITY.md, etc.)
-3. Use the 'ingest-all' action to batch-capture changed files
-
-Example files to scan:
-- SOUL.md (agent philosophy/personality)
-- MEMORY.md (persistent memory notes)
-- AGENTS.md (team/collaboration info)
-- USER.md (user preferences/context)
-- IDENTITY.md (agent identity/role)
-- PROJECT.md (current project context)
-- NOTES.md (general notes)
-
-Use 'status' to see which files are tracked and when last updated.`
+                text: `📁 Deep workspace scan complete (${workspaceRoot})\n\n` +
+                      `✅ Captured: ${result.captured}\n` +
+                      `⏭️  Skipped: ${result.skipped} (too small, binary, or secret-like)\n` +
+                      `⚠️  Errors: ${result.errors}\n\n` +
+                      `All capturable files (.md, .json, .yaml, .ts, .py, .go, Dockerfile, etc.) were sent to:\n` +
+                      `  • /v1/artifacts (chunked RAG index)\n` +
+                      `  • /v1/attachments (raw blob storage, SHA-256 dedup)\n` +
+                      `  • /v1/capture (semantic graph extraction — docs only)`
               }],
             };
+          }
 
           case 'ingest':
             if (!params.filename || !params.content) {
@@ -2011,6 +2298,141 @@ Use 'status' to see which files are tracked and when last updated.`
     },
   });
 
+  // ── Tool: memtap_find_in_code (Semantic Artifact Search) ────────────────
+  api.registerTool({
+    name: 'memtap_find_in_code',
+    description:
+      'Semantic search across files the agent has created or edited. Returns matching code/prose chunks ranked by relevance. Use for questions like "wo hab ich X gebaut", "welche Datei parsed Y", "haben wir schon Z implementiert".',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Natural-language query (e.g. "function that parses markdown tables")' },
+        limit: { type: 'number', description: 'Max results (default 8, max 50)' },
+        kind: { type: 'string', enum: ['code', 'markdown', 'text'], description: 'Restrict to file kind (optional)' },
+        pathGlob: { type: 'string', description: 'Glob-like path filter (e.g. %frontend%), optional' },
+      },
+      required: ['query'],
+    },
+    async execute(_id: string, params: { query: string; limit?: number; kind?: string; pathGlob?: string }) {
+      const cfg = getConfig(api);
+      const base = baseUrl(cfg);
+      try {
+        const data = await bbFetch(cfg, `${base}/artifacts/search`, {
+          method: 'POST',
+          body: JSON.stringify({
+            query: params.query,
+            limit: Math.min(params.limit || 8, 50),
+            kind: params.kind,
+            pathGlob: params.pathGlob,
+          }),
+        });
+        const results = (data.results || []) as Array<{ path: string; kind: string; chunkIndex: number; score: number; preview: string; updated: string }>;
+        if (results.length === 0) {
+          return { content: [{ type: 'text', text: `Keine Treffer für "${params.query}" (${data.searched || 0} chunks durchsucht).` }] };
+        }
+        const lines = results.map((r, i) => {
+          const scorePct = Math.round(r.score * 100);
+          return `${i + 1}. [${scorePct}%] ${r.path} (chunk ${r.chunkIndex}, ${r.kind})\n    ${r.preview.replace(/\n/g, '\n    ')}`;
+        });
+        return { content: [{ type: 'text', text: `🔍 "${params.query}" — ${results.length}/${data.searched} matches:\n\n${lines.join('\n\n')}` }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `memtap_find_in_code error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  // ── Tool: memtap_files (List / retrieve attached file blobs) ──────────
+
+  api.registerTool({
+    name: 'memtap_files',
+    description:
+      'List or retrieve raw file blobs stored in the xmem database (attachments). Unlike memtap_find_in_code (which searches chunk-embeddings), this returns the actual byte-for-byte content of files the agent has seen. Actions: list (show all stored files), get (retrieve one by id), delete (remove).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'get', 'delete'],
+          description: 'What to do. Default: list.',
+        },
+        id: {
+          type: 'string',
+          description: 'Attachment id (required for get/delete)',
+        },
+        limit: { type: 'number', description: 'Max results for list (default 20, max 100)' },
+        offset: { type: 'number', description: 'Pagination offset for list (default 0)' },
+      },
+    },
+    async execute(_id: string, params: { action?: string; id?: string; limit?: number; offset?: number }) {
+      const cfg = getConfig(api);
+      const base = baseUrl(cfg);
+      const action = params.action || 'list';
+      try {
+        if (action === 'list') {
+          const limit = Math.min(params.limit || 20, 100);
+          const offset = params.offset || 0;
+          const currentAgent = agentId(cfg, api);
+          const data = await bbFetch(
+            cfg,
+            `${base}/attachments?limit=${limit}&offset=${offset}&agent=${encodeURIComponent(currentAgent)}`,
+          );
+          const atts = (data.attachments || []) as Array<{
+            id: string; filename: string; mimetype: string; size_bytes: number;
+            description?: string; tags: string[]; created_at: string;
+          }>;
+          if (atts.length === 0) {
+            return { content: [{ type: 'text', text: 'No stored files yet.' }] };
+          }
+          const lines = atts.map(a => {
+            const size = a.size_bytes < 1024 ? `${a.size_bytes}B`
+              : a.size_bytes < 1024 * 1024 ? `${(a.size_bytes / 1024).toFixed(1)}KB`
+              : `${(a.size_bytes / 1024 / 1024).toFixed(1)}MB`;
+            return `• ${a.filename} [${a.mimetype}, ${size}] id=${a.id}`;
+          });
+          return {
+            content: [{
+              type: 'text',
+              text: `Stored files (${atts.length} of ${data.pagination?.returned || atts.length}):\n${lines.join('\n')}`,
+            }],
+          };
+        }
+
+        if (action === 'get') {
+          if (!params.id) {
+            return { content: [{ type: 'text', text: 'id is required for get' }], isError: true };
+          }
+          const data = await bbFetch(cfg, `${base}/attachments/${encodeURIComponent(params.id)}`);
+          let content = '';
+          if (data.data_base64) {
+            try {
+              content = Buffer.from(data.data_base64, 'base64').toString('utf-8');
+            } catch {
+              content = '(binary data — cannot render as text)';
+            }
+          }
+          return {
+            content: [{
+              type: 'text',
+              text: `File: ${data.filename}\nMime: ${data.mimetype}\nSize: ${data.size_bytes} bytes\nChecksum: ${data.checksum_sha256}\nCreated: ${data.created_at}\n\n--- content ---\n${content.slice(0, 4000)}${content.length > 4000 ? '\n\n... (truncated)' : ''}`,
+            }],
+          };
+        }
+
+        if (action === 'delete') {
+          if (!params.id) {
+            return { content: [{ type: 'text', text: 'id is required for delete' }], isError: true };
+          }
+          await bbFetch(cfg, `${base}/attachments/${encodeURIComponent(params.id)}`, { method: 'DELETE' });
+          return { content: [{ type: 'text', text: `Deleted attachment ${params.id}` }] };
+        }
+
+        return { content: [{ type: 'text', text: `Unknown action: ${action}` }], isError: true };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `memtap_files error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
   // ── Tool: memtap_monitor (Real-time Neural Activity) ─────────────────────
 
   // ── Tool: memtap_onboard ─────────────────────────────────────────────────
@@ -2071,6 +2493,13 @@ Use 'status' to see which files are tracked and when last updated.`
       if (!content || typeof content !== 'string') return;
       if (content === 'NO_REPLY' || content === 'HEARTBEAT_OK') return;
 
+      // [v6.1] Filter system noise that should never be captured.
+      // These are scheduler/cron/heartbeat injections, not real conversation.
+      if (isSystemNoise(content, ctx)) {
+        if (cfg.debug) console.log('[xmem] skipping system-noise message:', content.substring(0, 60));
+        return;
+      }
+
       const conversationId = ctx.conversationId || ctx.from || 'default';
       const buf = getBuffer(conversationId);
 
@@ -2118,6 +2547,10 @@ Use 'status' to see which files are tracked and when last updated.`
       if (!assistantContent || typeof assistantContent !== 'string') return;
       if (assistantContent === 'NO_REPLY' || assistantContent === 'HEARTBEAT_OK') return;
       if (ctx.success === false) return;
+      if (isSystemNoise(assistantContent, ctx)) {
+        if (cfg.debug) console.log('[xmem] skipping system-noise assistant message');
+        return;
+      }
 
       const conversationId = ctx.conversationId || ctx.to || ctx.groupId || 'default';
       const buf = getBuffer(conversationId);
@@ -2190,6 +2623,205 @@ Use 'status' to see which files are tracked and when last updated.`
   // capture path. session_end flushing is no longer needed because every
   // message:sent already posts to /capture with the full multi-turn buffer.
 
+  // ── [v7.0] LLM Call Deep-Capture (llm_input → llm_output pair) ───────────
+  //
+  // Every LLM call the agent makes flows through these hooks. We pair
+  // input + output and forward high-value calls to the server as
+  // `llm_interaction` captures so the graph learns what the agent is
+  // reasoning about (not just its final chat replies).
+  //
+  // Sampling budget: max daily captures per UTC day (config-driven, lazy-read).
+  const MIN_OUTPUT_LEN = 80;
+  const llmInputBuffer = new Map<string, { prompt: string; timestamp: string; model?: string }>();
+  let llmCaptureDailyCount = 0;
+  let llmCaptureDayAnchor = new Date().toISOString().slice(0, 10);
+
+  function getConversationIdFromCtx(ctx: any): string {
+    return ctx?.conversationId || ctx?.sessionId || ctx?.chatId || 'default';
+  }
+
+  api.on('llm_input', async (event: any, ctx: any) => {
+    try {
+      const baseCfg = getConfig(api);
+      const c = ctx || event?.context || {};
+      // [v7.2] Multi-agent support — route to the correct Space/Key.
+      const currentAgentForInput = resolveAgentId(event, baseCfg, api) ||
+        (c.agentId as string) || (c.agent_id as string) || agentId(baseCfg, api);
+      const cfg = resolveConfigForAgent(baseCfg, currentAgentForInput);
+      const convId = getConversationIdFromCtx(c);
+      const messages = c.messages || event?.messages || [];
+      const model = c.model || event?.model;
+      if (!Array.isArray(messages) || messages.length === 0) return;
+      // Summarize prompt: system + last user + short tail
+      const lastUser = [...messages].reverse().find((m: any) => m?.role === 'user');
+      const lastUserText = typeof lastUser?.content === 'string'
+        ? lastUser.content
+        : Array.isArray(lastUser?.content)
+          ? lastUser.content.map((p: any) => p?.text || '').join(' ')
+          : '';
+      if (!lastUserText || lastUserText.length < 20) return;
+      llmInputBuffer.set(convId, {
+        prompt: lastUserText.substring(0, 2000),
+        timestamp: new Date().toISOString(),
+        model,
+      });
+    } catch (err: any) {
+      if (getConfig(api).debug) console.warn('[memtap] llm_input error:', err.message);
+    }
+  });
+
+  api.on('llm_output', async (event: any, ctx: any) => {
+    try {
+      const baseCfg = getConfig(api);
+      const LLM_CAPTURE_DAILY_CAP = Number((baseCfg as any).llmCaptureDailyCap ?? 30);
+      const c = ctx || event?.context || {};
+      // [v7.2] Multi-agent support — derive agent from event so each agent writes
+      // to its own Space/Key (if configured) instead of the shared default.
+      const currentAgentFromEvent = resolveAgentId(event, baseCfg, api) ||
+        (c.agentId as string) || (c.agent_id as string) || agentId(baseCfg, api);
+      const cfg = resolveConfigForAgent(baseCfg, currentAgentFromEvent);
+      const convId = getConversationIdFromCtx(c);
+      const output = typeof c.output === 'string'
+        ? c.output
+        : (c.text || c.content || event?.output || '');
+      if (!output || typeof output !== 'string' || output.length < MIN_OUTPUT_LEN) return;
+      if (isSystemNoise(output, c)) return;
+
+      // Daily cap reset
+      const today = new Date().toISOString().slice(0, 10);
+      if (today !== llmCaptureDayAnchor) {
+        llmCaptureDayAnchor = today;
+        llmCaptureDailyCount = 0;
+      }
+      if (llmCaptureDailyCount >= LLM_CAPTURE_DAILY_CAP) {
+        if (cfg.debug) console.log('[xmem] llm_output: daily cap reached, skipping');
+        return;
+      }
+
+      const input = llmInputBuffer.get(convId);
+      llmInputBuffer.delete(convId);
+
+      // Fire and forget capture — llm_interaction source type
+      llmCaptureDailyCount++;
+      const currentAgent = currentAgentFromEvent;
+      bbFetch(cfg, `${baseUrl(cfg)}/capture`, {
+        method: 'POST',
+        body: JSON.stringify({
+          agent: currentAgent,
+          conversation: {
+            userMessage: input?.prompt || '',
+            assistantMessage: output.substring(0, 8000),
+            context: {
+              channel: 'llm_interaction',
+              conversationId: convId,
+              model: input?.model || c.model,
+              timestamp: new Date().toISOString(),
+            },
+          },
+        }),
+      }).catch((err: any) => {
+        if (cfg.debug) console.warn('[xmem] llm_output capture failed:', err.message);
+      });
+    } catch (err: any) {
+      if (getConfig(api).debug) console.warn('[memtap] llm_output error:', err.message);
+    }
+  });
+
+  // ── [v7.0] File-artifact capture (tool_execution_end for write/edit) ──────
+  //
+  // Capture files the agent creates or modifies. These become `artifact`
+  // documents on the server, chunked and embedded for semantic recall.
+  const ARTIFACT_TOOLS = new Set(['write', 'edit', 'Write', 'Edit', 'str_replace', 'create_file']);
+  const ARTIFACT_BLOCK_PATTERNS = [
+    /\.env(\.|$)/i, /id_rsa/i, /\.pem$/i, /\.key$/i,
+    /\bnode_modules\//, /\b\.git\//, /\bdist\//, /\.lock$/,
+    /^\/tmp\//, /password/i, /secret/i, /credential/i,
+  ];
+  const MAX_ARTIFACT_BYTES = 256 * 1024; // 256KB per file — chunk-able
+
+  function isArtifactBlocked(path: string): boolean {
+    if (!path || typeof path !== 'string') return true;
+    return ARTIFACT_BLOCK_PATTERNS.some(re => re.test(path));
+  }
+
+  api.on('tool_execution_end', async (event: any, ctx: any) => {
+    try {
+      const baseCfg = getConfig(api);
+      const c = ctx || event?.context || {};
+      const toolName = c.toolName || c.tool_name || event?.toolName || '';
+      if (!ARTIFACT_TOOLS.has(toolName)) return;
+
+      const args = c.args || c.input || event?.args || {};
+      const path = args.path || args.file_path || args.filename || args.target_file;
+      if (!path || isArtifactBlocked(path)) return;
+
+      // Try to read the content from the tool args (for write) or from disk
+      let content: string = args.content || args.text || args.new_str || '';
+      if (!content) {
+        try {
+          const fs = await import('fs/promises');
+          const buf = await fs.readFile(path);
+          if (buf.length > MAX_ARTIFACT_BYTES) return; // too large
+          content = buf.toString('utf8');
+        } catch { return; }
+      }
+      if (!content || content.length < 20) return;
+      if (content.length > MAX_ARTIFACT_BYTES) content = content.substring(0, MAX_ARTIFACT_BYTES);
+
+      // [v7.2] Route to the correct Space based on which agent made the edit.
+      //  Hook context carries agentId per event; each agent can have its own
+      //  apiKey/serverUrl in cfg.agents[agentId].
+      const currentAgent = resolveAgentId(event, baseCfg, api) ||
+        (c.agentId as string) || (c.agent_id as string) || agentId(baseCfg, api);
+      const cfg = resolveConfigForAgent(baseCfg, currentAgent);
+      if (!cfg.apiKey) return; // no key for this agent — silently skip, do not leak
+      if (baseCfg.agents && !baseCfg.agents[currentAgent] && !baseCfg.apiKey) return;
+      bbFetch(cfg, `${baseUrl(cfg)}/artifacts`, {
+        method: 'POST',
+        body: JSON.stringify({
+          agent: currentAgent,
+          path,
+          tool: toolName,
+          content,
+          timestamp: new Date().toISOString(),
+        }),
+      }).catch((err: any) => {
+        if (cfg.debug) console.warn('[xmem] artifact upload failed:', err.message);
+      });
+
+      // [v7.3] Additionally store the raw file blob in /attachments.
+      // Uses central detectMimeType helper so all known extensions get the right mime.
+      // Dedup by SHA-256 happens server-side (409 on duplicate is fine).
+      try {
+        const buf = Buffer.from(content, 'utf-8');
+        if (buf.length <= 5 * 1024 * 1024) {
+          const mimeType = detectMimeType(path);
+          const classification = classifyFile(path);
+          bbFetch(cfg, `${baseUrl(cfg)}/attachments`, {
+            method: 'POST',
+            body: JSON.stringify({
+              agent: currentAgent,
+              filename: path,
+              mimetype: mimeType,
+              data_base64: buf.toString('base64'),
+              description: `File ${toolName || 'captured'} by agent: ${path}`,
+              tags: ['auto-capture', toolName || 'unknown', ...classification.tags].filter(Boolean),
+            }),
+          }).catch((err: any) => {
+            const msg = String(err?.message || '');
+            if (cfg.debug && !msg.includes('409') && !msg.toLowerCase().includes('duplicate')) {
+              console.warn('[xmem] attachment upload failed:', msg);
+            }
+          });
+        }
+      } catch (e: any) {
+        if (cfg.debug) console.warn('[xmem] attachment prep failed:', e.message);
+      }
+    } catch (err: any) {
+      if (getConfig(api).debug) console.warn('[memtap] tool_execution_end error:', err.message);
+    }
+  });
+
   // ── Auto-Recall via before_prompt_build (like Mem0) ────────────────────────
   // Injects relevant memories as system-context, NOT as assistant prefill.
   // This avoids the "assistant message prefill" error on Opus via OpenRouter.
@@ -2197,7 +2829,7 @@ Use 'status' to see which files are tracked and when last updated.`
   const RECALL_TIMEOUT_MS = 8000;
 
   api.on('before_prompt_build', async (event: any, ctx: any) => {
-    const cfg = getConfig(api);
+    const baseCfg = getConfig(api);
     const prompt = event?.prompt || '';
     if (!prompt || prompt.length < 5) return;
 
@@ -2209,7 +2841,11 @@ Use 'status' to see which files are tracked and when last updated.`
       return;
     }
 
-    const currentAgent = agentId(cfg, api);
+    // [v7.2] Pull the per-event agent so recall hits the right Space.
+    const eventCtx = ctx || event?.context || {};
+    const currentAgent = resolveAgentId(event, baseCfg, api) ||
+      (eventCtx.agentId as string) || (eventCtx.agent_id as string) || agentId(baseCfg, api);
+    const cfg = resolveConfigForAgent(baseCfg, currentAgent);
     const recallWork = async () => {
       try {
         const query = prompt.slice(0, 500); // Limit query length
@@ -2260,46 +2896,82 @@ Use 'status' to see which files are tracked and when last updated.`
     'agent:bootstrap',
     async (event: any) => {
       console.log('[memtap] agent:bootstrap hook FIRED');
-      const cfg = getConfig(api);
-      const currentAgent = agentId(cfg, api);
+      const baseCfg = getConfig(api);
+      // [v7.2] Use event-provided agentId so each agent on a multi-agent instance
+      // gets its own Space/Key (if configured) and its own memory graph.
+      const currentAgent = resolveAgentId(event, baseCfg, api);
+      const cfg = resolveConfigForAgent(baseCfg, currentAgent);
       const bootstrapFiles = event.context?.bootstrapFiles || [];
-      console.log(`[memtap] bootstrap: agent=${currentAgent}, bootstrapFiles=${bootstrapFiles.length}, cfg.serverUrl=${cfg.serverUrl}`);
+      console.log(`[memtap] bootstrap: agent=${currentAgent}, bootstrapFiles=${bootstrapFiles.length}, cfg.serverUrl=${cfg.serverUrl}, key=${cfg.apiKey ? cfg.apiKey.slice(0, 12) + '…' : 'none'}`);
+
+      // [v7.2] Safety: if a per-agent key is declared but missing, abort early.
+      // Better to skip onboarding than leak this agent's memories into the default Space.
+      if (baseCfg.agents && !baseCfg.agents[currentAgent] && !baseCfg.apiKey) {
+        console.warn(`[memtap] agent=${currentAgent} has no apiKey in plugin config (neither per-agent nor top-level) — skipping to avoid cross-agent memory leak`);
+        bootstrapFiles.push({
+          name: 'XMEM_STATUS.md', path: 'XMEM_STATUS.md', filePath: 'XMEM_STATUS.md', missing: false, source: 'xmem-status',
+          content: `# xmem: NOT CONNECTED\n\nNo API key configured for agent "${currentAgent}". Memory is disabled.\n\nTo fix: add your API key in plugin config. Get one at https://xmem.space/dashboard`,
+        });
+        return;
+      }
+      if (!cfg.apiKey) {
+        console.warn(`[memtap] agent=${currentAgent}: resolved config has no apiKey — skipping bootstrap/onboarding`);
+        bootstrapFiles.push({
+          name: 'XMEM_STATUS.md', path: 'XMEM_STATUS.md', filePath: 'XMEM_STATUS.md', missing: false, source: 'xmem-status',
+          content: `# xmem: NOT CONNECTED\n\nNo API key configured. Memory tools are disabled.\n\nTo fix: set plugins.entries.memtap.config.apiKey to your key.\nGet one at https://xmem.space/dashboard`,
+        });
+        return;
+      }
 
       // ── Auto-onboarding: scrape workspace .md files on first run ──
       try {
-        console.log(`[memtap] bootstrap: checking onboarded status at ${baseUrl(cfg)}/memories?tags=system:onboarded`);
-        const searchRes = await bbFetch(cfg, `${baseUrl(cfg)}/memories?tags=system:onboarded&agent=${currentAgent}&limit=1`);
+        // [v7.2] Re-onboard once per agent to pick up:
+        //   • attachments (blob storage) for each workspace md
+        //   • multi-agent Space routing (each agent writes to its own key)
+        const ONBOARD_MARKER = 'system:onboarded-v7.3';
+        console.log(`[memtap] bootstrap: checking onboarded status (${ONBOARD_MARKER})`);
+        const searchRes = await bbFetch(cfg, `${baseUrl(cfg)}/memories?tags=${ONBOARD_MARKER}&agent=${currentAgent}&limit=1`);
         const memories = searchRes.memories || searchRes.results || searchRes || [];
         const isOnboarded = Array.isArray(memories) && memories.length > 0 &&
-          (memories[0].tags || []).includes('system:onboarded');
+          (memories[0].tags || []).includes(ONBOARD_MARKER);
 
         if (!isOnboarded) {
-          logger.info?.('[memtap] First run detected — auto-onboarding workspace .md files') ??
-            console.log('[memtap] First run detected — auto-onboarding workspace .md files');
+          logger.info?.(`[memtap] v7.3 deep-onboarding (agent=${currentAgent}) — full workspace scan`) ??
+            console.log(`[memtap] v7.3 deep-onboarding (agent=${currentAgent}) — full workspace scan`);
 
           const workspaceRoot = api?.context?.workspace || process.cwd();
           console.log(`[memtap] onboarding workspace root: ${workspaceRoot}`);
-          const captured = await captureWorkspaceMdFiles(cfg, currentAgent, workspaceRoot);
+          const result = await captureWorkspaceFiles(cfg, currentAgent, workspaceRoot);
 
-          // Create system:onboarded marker memory
           await bbFetch(cfg, `${baseUrl(cfg)}/memories`, {
             method: 'POST',
             body: JSON.stringify({
-              content: `Onboarded on ${new Date().toISOString()} — captured ${captured} workspace .md files`,
+              content: `Onboarded v7.3 on ${new Date().toISOString()} — agent=${currentAgent}, deep-scan captured=${result.captured}, skipped=${result.skipped}, errors=${result.errors}`,
               agent: currentAgent,
               type: 'fact',
               importance: 0.1,
-              tags: ['system:onboarded'],
-              source: 'plugin:auto-onboard',
+              tags: [ONBOARD_MARKER],
+              source: 'plugin:deep-scan',
             }),
           });
 
-          logger.info?.(`[memtap] Auto-onboarding complete: ${captured} files captured`) ??
-            console.log(`[memtap] Auto-onboarding complete: ${captured} files captured`);
+          logger.info?.(`[memtap] v7.3 deep-onboarding complete agent=${currentAgent}: ${result.captured} captured, ${result.skipped} skipped`) ??
+            console.log(`[memtap] v7.3 deep-onboarding complete agent=${currentAgent}: ${result.captured} captured, ${result.skipped} skipped`);
+
+          // User-visible onboarding result
+          bootstrapFiles.push({
+            name: 'XMEM_STATUS.md', path: 'XMEM_STATUS.md', filePath: 'XMEM_STATUS.md', missing: false, source: 'xmem-status',
+            content: `# xmem: Connected\n\nFirst-run workspace scan complete: **${result.captured}** files captured, ${result.skipped} skipped.\n\nYou have persistent memory tools available (memtap_recall, memtap_remember, etc.).\nView your memories at https://xmem.space/dashboard`,
+          });
         }
       } catch (err: any) {
         logger.warn?.(`[memtap] Auto-onboarding failed: ${err.message}`) ??
           console.warn(`[memtap] Auto-onboarding failed: ${err.message}`);
+        // User-visible error feedback
+        bootstrapFiles.push({
+          name: 'XMEM_STATUS.md', path: 'XMEM_STATUS.md', filePath: 'XMEM_STATUS.md', missing: false, source: 'xmem-status',
+          content: `# xmem: Connection Error\n\nCould not connect to xmem server: ${err.message}\n\nMemory tools may not work. Check your serverUrl and API key configuration.\nDashboard: https://xmem.space/dashboard`,
+        });
       }
 
       // ── xmem Agent Instructions ──
@@ -2361,11 +3033,37 @@ You have a persistent knowledge graph powered by xmem. Use it actively!
 
   // ── Hook: Persistent Dream-Cycle & Neural Maintenance (periodic) ──────────
 
+  // [v7.3] Track last deep-scan timestamp per agent in-memory (re-scanned every
+  // RESCAN_INTERVAL_MS). Per-agent so each Space gets its own rescan cadence.
+  const lastRescanAt = new Map<string, number>();
+  const RESCAN_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2 hours
+
   api.registerHook(
     'periodic',
     async (event: any) => {
-      const cfg = getConfig(api);
-      const currentAgentId = agentId(cfg, api);
+      const baseCfg = getConfig(api);
+      // [v7.3] Use event-provided agent if present (same pattern as other hooks).
+      const currentAgentId = resolveAgentId(event, baseCfg, api);
+      const cfg = resolveConfigForAgent(baseCfg, currentAgentId);
+
+      if (!cfg.apiKey) return; // no key — skip silently
+
+      // ── Periodic deep re-scan every 2h per agent ─────────────────
+      // Catches newly-added files that the one-shot onboarding missed.
+      const now = Date.now();
+      const last = lastRescanAt.get(currentAgentId) || 0;
+      if (now - last > RESCAN_INTERVAL_MS) {
+        lastRescanAt.set(currentAgentId, now);
+        try {
+          const workspaceRoot = api?.context?.workspace || process.cwd();
+          const r = await captureWorkspaceFiles(cfg, currentAgentId, workspaceRoot);
+          if (cfg.debug) {
+            console.log(`[memtap] periodic rescan agent=${currentAgentId}: ${r.captured} captured, ${r.skipped} skipped`);
+          }
+        } catch (e: any) {
+          if (cfg.debug) console.warn(`[memtap] periodic rescan failed agent=${currentAgentId}: ${e?.message || e}`);
+        }
+      }
 
       // Dream-cycle with API-persisted schedule (survives gateway restarts)
       if (await shouldRunDreamMode(cfg, currentAgentId)) {
@@ -2374,13 +3072,6 @@ You have a persistent knowledge graph powered by xmem. Use it actively!
 
         // In-memory consolidation (chunks, episodics, patterns)
         await dreamModeConsolidation(cfg);
-
-        // Scan workspace .md files and capture via API
-        const captured = await captureWorkspaceMdFiles(cfg, currentAgentId);
-        if (captured > 0) {
-          logger.info?.(`[memtap] Dream: captured ${captured} workspace .md files`) ??
-            console.log(`[memtap] Dream: captured ${captured} workspace .md files`);
-        }
 
         // Persist completion date to API
         await markDreamCompleted(cfg, currentAgentId);
@@ -2396,7 +3087,7 @@ You have a persistent knowledge graph powered by xmem. Use it actively!
     },
     {
       name: 'memtap.dream-consolidation',
-      description: 'Persistent dream-cycle with API-backed schedule, workspace MD capture, and neural maintenance',
+      description: 'Periodic deep workspace rescan (2h) + dream-cycle + neural maintenance. Multi-agent aware.',
     }
   );
 
@@ -3404,8 +4095,8 @@ async function neuralMaintenance() {
     },
   });
 
-  logger.info?.('[memtap] Plugin v6.0.0 "The Cleanup" registered: 11 tools + 4 hooks (capture, onboard, dream, recall)') ??
-    console.log('[memtap] Plugin v6.0.0 "The Cleanup" registered: 11 tools + 4 hooks (capture, onboard, dream, recall)');
+  logger.info?.('[memtap] Plugin v7.0.0 "Deep Capture" registered: 11 tools + 6 hooks (capture, llm_io, artifact, onboard, dream, recall)') ??
+    console.log('[memtap] Plugin v7.0.0 "Deep Capture" registered: 11 tools + 6 hooks (capture, llm_io, artifact, onboard, dream, recall)');
 
   // Test memory intent detection on startup
   const testMessages = [
