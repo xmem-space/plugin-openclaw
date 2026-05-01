@@ -2958,11 +2958,11 @@ export default definePluginEntry({
           logger.info?.(`[memtap] v7.3 deep-onboarding complete agent=${currentAgent}: ${result.captured} captured, ${result.skipped} skipped`) ??
             console.log(`[memtap] v7.3 deep-onboarding complete agent=${currentAgent}: ${result.captured} captured, ${result.skipped} skipped`);
 
-          // User-visible onboarding result
-          bootstrapFiles.push({
-            name: 'XMEM_STATUS.md', path: 'XMEM_STATUS.md', filePath: 'XMEM_STATUS.md', missing: false, source: 'xmem-status',
-            content: `# xmem: Connected\n\nFirst-run workspace scan complete: **${result.captured}** files captured, ${result.skipped} skipped.\n\nYou have persistent memory tools available (memtap_recall, memtap_remember, etc.).\nView your memories at https://xmem.space/dashboard`,
-          });
+          // NOTE: We intentionally do NOT push a success XMEM_STATUS.md into bootstrapFiles —
+          // that risks triggering assistant-prefill errors on some LLMs (see DISABLED block below).
+          // The success state is recorded via the /memories POST above (onboard marker) so the
+          // dashboard and subsequent runs can see it. Error/missing-key paths still push status
+          // because those are failure modes the user *must* see.
         }
       } catch (err: any) {
         logger.warn?.(`[memtap] Auto-onboarding failed: ${err.message}`) ??
