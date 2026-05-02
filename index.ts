@@ -1,5 +1,7 @@
 /**
  * xmem — Graph-based Long-Term Memory Plugin for OpenClaw
+ * v7.4.0 "Cache & Ignore" — persistent SHA256 cache (.xmem-hashes.json) skips
+ *                           unchanged files; .xmemignore for user-configurable exclusions.
  * v7.3.0 "Deep Capture" — full workspace ingestion (all relevant files, 4 levels
  *                         deep), periodic re-scan every 2h, multi-agent aware.
  *
@@ -36,6 +38,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import * as crypto from 'crypto';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -175,13 +178,110 @@ function storeImportance(userValue: number): number {
   return Math.min(1, Math.max(0, userValue / 10));
 }
 
-/** Simple string hash for file diff detection (no crypto import needed) */
+/** SHA256 content hash for file change detection */
+function sha256Hash(s: string): string {
+  return crypto.createHash('sha256').update(s, 'utf-8').digest('hex');
+}
+
+/** @deprecated v7.4 — use sha256Hash. Kept for ingest/ingest-all backward compat. */
 function simpleHash(s: string): string {
   let h = 0;
   for (let i = 0; i < s.length; i++) {
     h = ((h << 5) - h + s.charCodeAt(i)) | 0;
   }
   return h.toString(36);
+}
+
+// ── Persistent SHA256 Cache (.xmem-hashes.json) ────────────────────────────
+
+interface HashCacheFileEntry {
+  sha256: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  lastSentAt: string;
+  endpoints: string[];
+}
+
+interface HashCacheAgentData {
+  lastScan: string;
+  serverUrlHash: string;
+  files: Record<string, HashCacheFileEntry>;
+}
+
+interface HashCacheFile {
+  version: number;
+  agents: Record<string, HashCacheAgentData>;
+}
+
+function loadHashCache(workspacePath: string): HashCacheFile {
+  const cacheFile = path.join(workspacePath, '.xmem-hashes.json');
+  try {
+    const raw = fs.readFileSync(cacheFile, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.version === 1 && parsed.agents) {
+      return parsed as HashCacheFile;
+    }
+    console.warn('[memtap] .xmem-hashes.json: unexpected format, starting fresh');
+  } catch (err: any) {
+    if (err.code !== 'ENOENT') {
+      console.warn(`[memtap] .xmem-hashes.json: could not read (${err.message}), starting fresh`);
+    }
+  }
+  return { version: 1, agents: {} };
+}
+
+function saveHashCache(workspacePath: string, cache: HashCacheFile): void {
+  const cacheFile = path.join(workspacePath, '.xmem-hashes.json');
+  try {
+    fs.writeFileSync(cacheFile, JSON.stringify(cache, null, 2), 'utf-8');
+  } catch (err: any) {
+    console.warn(`[memtap] .xmem-hashes.json: could not write (${err.message}), cache not persisted`);
+  }
+}
+
+function getAgentCache(cache: HashCacheFile, agentId: string, serverUrl: string): HashCacheAgentData {
+  const serverUrlHash = crypto.createHash('sha256').update(serverUrl).digest('hex').slice(0, 16);
+  if (!cache.agents[agentId]) {
+    cache.agents[agentId] = { lastScan: '', serverUrlHash, files: {} };
+  }
+  const agentCache = cache.agents[agentId];
+  // Invalidate if server changed
+  if (agentCache.serverUrlHash !== serverUrlHash) {
+    console.log(`[memtap] cache invalidated for agent=${agentId}: serverUrl changed`);
+    cache.agents[agentId] = { lastScan: '', serverUrlHash, files: {} };
+  }
+  return cache.agents[agentId];
+}
+
+// ── .xmemignore Support ────────────────────────────────────────────────────
+
+let ignoreModule: any = null;
+
+function loadIgnoreInstance(workspacePath: string, debug?: boolean): any | null {
+  // Lazy-load the ignore package
+  if (!ignoreModule) {
+    try {
+      ignoreModule = require('ignore');
+    } catch {
+      if (debug) console.warn('[memtap] ignore package not available, .xmemignore disabled');
+      return null;
+    }
+  }
+
+  const ignorePath = path.join(workspacePath, '.xmemignore');
+  try {
+    const content = fs.readFileSync(ignorePath, 'utf-8');
+    const ig = ignoreModule.default ? ignoreModule.default() : ignoreModule();
+    ig.add(content);
+    const patternCount = content.split(/\r?\n/).filter((l: string) => l.trim() && !l.trim().startsWith('#')).length;
+    if (debug) console.log(`[memtap] .xmemignore loaded: ${patternCount} patterns`);
+    return ig;
+  } catch (err: any) {
+    if (err.code !== 'ENOENT') {
+      console.warn(`[memtap] .xmemignore: could not read (${err.message}), proceeding without`);
+    }
+    return null;
+  }
 }
 
 /** Workspace files tracking for ingestion */
@@ -348,10 +448,12 @@ function isCaptureFile(name: string): boolean {
   return false;
 }
 
-/** [v7.3] Collect all capturable files in workspace (not just .md). */
-function collectWorkspaceFiles(rootPath: string, maxDepth = 4): string[] {
+/** [v7.3] Collect all capturable files in workspace (not just .md).
+ *  [v7.4] Added ignoreInstance param for .xmemignore support. */
+function collectWorkspaceFiles(rootPath: string, maxDepth = 4, ignoreInstance?: any): string[] {
   const results: string[] = [];
   const seen = new Set<string>();
+  let ignoredCount = 0;
   const skipDirs = new Set([
     'node_modules', '.git', '.openclaw', 'dist', 'build', 'out', '.next', '.nuxt',
     'coverage', '.cache', '.parcel-cache', '.turbo', '.vite', '.svelte-kit',
@@ -372,15 +474,26 @@ function collectWorkspaceFiles(rootPath: string, maxDepth = 4): string[] {
 
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
+      const relativePath = path.relative(rootPath, full);
       if (entry.isDirectory()) {
         if (skipDirs.has(entry.name)) continue;
         if (entry.name.startsWith('.') && entry.name !== '.openclaw' && depth > 0) continue;
+        // Check .xmemignore for directories (append / for directory matching)
+        if (ignoreInstance && ignoreInstance.ignores(relativePath + '/')) {
+          ignoredCount++;
+          continue;
+        }
         walk(full, depth + 1);
         continue;
       }
       if (!entry.isFile()) continue;
       if (!isCaptureFile(entry.name)) continue;
       if (isSensitiveFilename(entry.name)) continue;
+      // Check .xmemignore for files
+      if (ignoreInstance && ignoreInstance.ignores(relativePath)) {
+        ignoredCount++;
+        continue;
+      }
       if (seen.has(full)) continue;
       // Size check — skip files > 512KB inline (they can still come via /attachments)
       try {
@@ -393,6 +506,9 @@ function collectWorkspaceFiles(rootPath: string, maxDepth = 4): string[] {
   }
 
   walk(rootPath, 0);
+  if (ignoreInstance && ignoredCount > 0) {
+    console.log(`[memtap] .xmemignore: ${ignoredCount} paths excluded`);
+  }
   return results;
 }
 
@@ -464,17 +580,43 @@ function classifyFile(filename: string): { kind: string; tags: string[] } {
 
 /**
  * [v7.3] Deep workspace capture — all relevant files, not just .md.
+ * [v7.4] Added persistent SHA256 cache + .xmemignore support.
  * Drop-in replacement for captureWorkspaceMdFiles (kept as alias below).
  */
-async function captureWorkspaceFiles(cfg: MemTapConfig, agent: string, workspacePath?: string): Promise<{ captured: number; skipped: number; errors: number }> {
+async function captureWorkspaceFiles(cfg: MemTapConfig, agent: string, workspacePath?: string, options?: { force?: boolean }): Promise<{ captured: number; skipped: number; errors: number; cacheHits: number }> {
   const cwd = workspacePath || process.cwd();
-  const stats = { captured: 0, skipped: 0, errors: 0 };
+  const force = options?.force ?? false;
+  const stats = { captured: 0, skipped: 0, errors: 0, cacheHits: 0 };
   try {
-    const files = collectWorkspaceFiles(cwd, 4);
+    // Load .xmemignore
+    const ig = loadIgnoreInstance(cwd, cfg.debug);
+
+    // Load persistent hash cache
+    const cache = loadHashCache(cwd);
+    const serverUrl = cfg.serverUrl || 'https://api.xmem.space';
+    const agentCache = getAgentCache(cache, agent, serverUrl);
+
+    const files = collectWorkspaceFiles(cwd, 4, ig);
     if (cfg.debug) console.log(`[memtap] deep-scan: found ${files.length} files in ${cwd}`);
+
+    // Log cache stats
+    const cachedFileCount = Object.keys(agentCache.files).length;
+    if (cachedFileCount > 0 || cfg.debug) {
+      console.log(`[memtap] cache loaded: ${cachedFileCount} files cached${force ? ' (force=true, bypassing)' : ''}`);
+    }
+
+    let newCount = 0, changedCount = 0, unchangedCount = 0;
 
     for (const fullPath of files) {
       try {
+        const relativeName = path.relative(cwd, fullPath) || path.basename(fullPath);
+
+        // Stat the file for mtime + size
+        let fileStat: fs.Stats;
+        try {
+          fileStat = fs.statSync(fullPath);
+        } catch { stats.errors++; continue; }
+
         const content = fs.readFileSync(fullPath, 'utf-8');
         if (content.length < 20) { stats.skipped++; continue; }
         if (containsSecrets(content)) {
@@ -482,9 +624,24 @@ async function captureWorkspaceFiles(cfg: MemTapConfig, agent: string, workspace
           stats.skipped++;
           continue;
         }
-        const relativeName = path.relative(cwd, fullPath) || path.basename(fullPath);
+
+        // SHA256 hash for cache comparison
+        const hash = sha256Hash(content);
+        const cached = agentCache.files[relativeName];
+
+        // Cache hit: skip if hash matches and not forced
+        if (!force && cached && cached.sha256 === hash && cached.mtimeMs === fileStat.mtimeMs) {
+          stats.cacheHits++;
+          unchangedCount++;
+          continue;
+        }
+
+        // Determine if new or changed
+        if (cached) { changedCount++; } else { newCount++; }
+
         const classification = classifyFile(relativeName);
         const mimeType = detectMimeType(relativeName);
+        const sentEndpoints: string[] = [];
 
         // 1) /v1/artifacts — chunked, embedded, RAG-searchable
         try {
@@ -498,6 +655,7 @@ async function captureWorkspaceFiles(cfg: MemTapConfig, agent: string, workspace
               tool: 'plugin:deep-scan',
             }),
           });
+          sentEndpoints.push('artifact');
         } catch (e: any) {
           if (cfg.debug) console.warn(`[memtap] artifact failed ${relativeName}: ${e.message}`);
         }
@@ -517,6 +675,7 @@ async function captureWorkspaceFiles(cfg: MemTapConfig, agent: string, workspace
                 tags: ['workspace', 'auto-capture', ...classification.tags],
               }),
             });
+            sentEndpoints.push('attachment');
           }
         } catch (e: any) {
           const msg = String(e?.message || '');
@@ -546,8 +705,18 @@ async function captureWorkspaceFiles(cfg: MemTapConfig, agent: string, workspace
                 options: { maxMemories: 15 },
               }),
             });
+            sentEndpoints.push('capture');
           } catch { /* non-fatal */ }
         }
+
+        // Update cache entry on successful send
+        agentCache.files[relativeName] = {
+          sha256: hash,
+          sizeBytes: fileStat.size,
+          mtimeMs: fileStat.mtimeMs,
+          lastSentAt: new Date().toISOString(),
+          endpoints: sentEndpoints,
+        };
 
         stats.captured++;
       } catch (e: any) {
@@ -555,8 +724,13 @@ async function captureWorkspaceFiles(cfg: MemTapConfig, agent: string, workspace
         if (cfg.debug) console.warn(`[memtap] deep-scan read failed for ${fullPath}: ${e?.message || e}`);
       }
     }
-    if (cfg.debug) {
-      console.log(`[memtap] deep-scan complete: ${stats.captured} captured, ${stats.skipped} skipped, ${stats.errors} errors`);
+
+    // Persist cache
+    agentCache.lastScan = new Date().toISOString();
+    saveHashCache(cwd, cache);
+
+    if (cfg.debug || stats.cacheHits > 0) {
+      console.log(`[memtap] deep-scan complete: ${stats.captured} captured, ${stats.cacheHits} cache-hits (${newCount} new, ${changedCount} changed, ${unchangedCount} unchanged), ${stats.skipped} skipped, ${stats.errors} errors`);
     }
   } catch { /* cwd not readable */ }
   return stats;
@@ -1217,7 +1391,7 @@ export default definePluginEntry({
 
   api.registerTool({
     name: 'memtap_scan',
-    description: 'Workspace file scanner for automatic ingestion of .md files (SOUL.md, MEMORY.md, etc.)',
+    description: 'Workspace file scanner for automatic ingestion of workspace files (deep scan with SHA256 cache)',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1226,6 +1400,10 @@ export default definePluginEntry({
           type: 'string',
           enum: ['workspace', 'ingest', 'ingest-all', 'status', 'diff'],
           description: 'Action to perform: workspace (scan for .md files), ingest (single file), ingest-all (batch), status (tracking info), diff (hash comparison)',
+        },
+        force: {
+          type: 'boolean',
+          description: 'Force re-ingest all files, bypassing the SHA256 cache (default: false)',
         },
         filename: {
           type: 'string',
@@ -1257,20 +1435,23 @@ export default definePluginEntry({
 
         switch (params.action) {
           case 'workspace': {
-            // [v7.3] Real deep scan — no more "agent must provide files" stub.
+            // [v7.4] Deep scan with SHA256 cache + .xmemignore support.
             const workspaceRoot = api?.context?.workspace || process.cwd();
-            const result = await captureWorkspaceFiles(cfg, currentAgentId, workspaceRoot);
+            const force = params.force === true;
+            const result = await captureWorkspaceFiles(cfg, currentAgentId, workspaceRoot, { force });
             return {
               content: [{
                 type: 'text',
-                text: `📁 Deep workspace scan complete (${workspaceRoot})\n\n` +
+                text: `📁 Deep workspace scan complete (${workspaceRoot})${force ? ' [FORCE]' : ''}\n\n` +
                       `✅ Captured: ${result.captured}\n` +
+                      `💾 Cache hits: ${result.cacheHits} (unchanged files skipped)\n` +
                       `⏭️  Skipped: ${result.skipped} (too small, binary, or secret-like)\n` +
                       `⚠️  Errors: ${result.errors}\n\n` +
                       `All capturable files (.md, .json, .yaml, .ts, .py, .go, Dockerfile, etc.) were sent to:\n` +
                       `  • /v1/artifacts (chunked RAG index)\n` +
                       `  • /v1/attachments (raw blob storage, SHA-256 dedup)\n` +
-                      `  • /v1/capture (semantic graph extraction — docs only)`
+                      `  • /v1/capture (semantic graph extraction — docs only)\n\n` +
+                      `Cache: .xmem-hashes.json | Ignore: .xmemignore`
               }],
             };
           }

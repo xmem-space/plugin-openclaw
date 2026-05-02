@@ -1,6 +1,6 @@
 {
   "name": "@xmem.space/openclaw-plugin",
-  "version": "7.3.1",
+  "version": "7.4.0",
   "description": "OpenClaw collector plugin for xmem — graph-based long-term memory for AI agents. Deep workspace capture (all relevant file types, 4 levels deep, periodic re-scan every 2h). Multi-agent aware with per-agent Space/Key routing. Triple-ingest (artifacts + attachments + graph). Auto-capture hooks, onboarding, and dream mode.",
   "keywords": [
     "openclaw",
@@ -28,6 +28,9 @@
       "./index.ts"
     ]
   },
+  "dependencies": {
+    "ignore": "^5.3.2"
+  },
   "scripts": {
     "postinstall": "bash scripts/post-install.sh 2>/dev/null || true"
   },
@@ -35,7 +38,8 @@
     "index.ts",
     "openclaw.plugin.json",
     "README.md",
-    "scripts/post-install.sh"
+    "scripts/post-install.sh",
+    "scripts/xmemignore.template"
   ],
   "engines": {
     "node": ">=18"
