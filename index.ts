@@ -436,6 +436,9 @@ const CAPTURE_FILENAMES = new Set([
 ]);
 
 function isCaptureFile(name: string): boolean {
+  // [v7.4] Never capture our own cache file — avoids a feedback loop where
+  // the SHA cache gets uploaded as an artifact on every scan.
+  if (name === '.xmem-hashes.json') return false;
   if (CAPTURE_FILENAMES.has(name)) return true;
   const lower = name.toLowerCase();
   // Exact dotfiles with no extension logic

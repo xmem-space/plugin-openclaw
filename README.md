@@ -25,6 +25,13 @@ openclaw gateway restart
 
 That's it. Your agent now has memory.
 
+## What's New in v7.4 — "Cache & Ignore"
+
+- **Persistent SHA256 cache** (`.xmem-hashes.json` at workspace root) — re-scans skip unchanged files, saving ~80–90% of requests when re-onboarding.
+- **`.xmemignore`** — gitignore-syntax file to exclude paths from the workspace scan (supports `!` negation). See `scripts/xmemignore.template` for a starter.
+- **`memtap_scan { force: true }`** — bypass the cache and re-send every file.
+- Fully backward compatible: without these files, the plugin behaves exactly as v7.3.
+
 ## What It Does
 
 ### 14 Tools
