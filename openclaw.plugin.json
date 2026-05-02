@@ -5,7 +5,7 @@
   "postInstall": {
     "message": "xmem installed! Add 'memtap' to tools.allow in your config:\n\n  tools: { allow: [\"memtap\"] }\n\nThen configure your API key:\n\n  plugins.entries.memtap.config.apiKey: \"mt_live_xxx\"\n\nGet your key at https://xmem.space/dashboard"
   },
-  "version": "7.3.1",
+  "version": "7.4.0",
   "description": "Graph-based long-term memory for OpenClaw agents \u2014 workspace file ingestion, scheduled dream mode, semantic recall, GraphRAG, entity management, decision tracking, neural auto-capture, implicit memory detection, intent patterns, consolidation, profiles, and adaptive decay.",
   "defaultConfig": {
     "serverUrl": "https://api.xmem.space",
