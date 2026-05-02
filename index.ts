@@ -1,5 +1,8 @@
 /**
  * xmem — Graph-based Long-Term Memory Plugin for OpenClaw
+ * v8.0.0 "AST & Intelligence" — AST code analysis, audio/video transcription,
+ *                                community detection, god-node hygiene, surprising
+ *                                connections, and full graph health reports.
  * v7.4.0 "Cache & Ignore" — persistent SHA256 cache (.xmem-hashes.json) skips
  *                           unchanged files; .xmemignore for user-configurable exclusions.
  * v7.3.0 "Deep Capture" — full workspace ingestion (all relevant files, 4 levels
@@ -14,6 +17,12 @@
  *  - memtap_manage        — memory management (actions: get|update|delete|list-entities|merge-entities|entity-memories|create-edge|graph-overview|graph-gaps|graph-clusters|graph-connections|graph-traverse|decay-report|contradictions|dedup-scan|resolve-contradictions|run-all|attach)
  *  - memtap_analyze       — analysis tools (actions: graphrag|bulletin|infer|profile|export)
  *  - memtap_track         — decision tracking (actions: list-decisions|create-decision|resolve-decision|defer-decision|record-outcome|consolidate)
+ *  - memtap_code          — AST code analysis (actions: languages|stats|symbols|calls)
+ *  - memtap_transcribe    — audio/video transcription via server
+ *  - memtap_communities   — Louvain community detection (actions: list|compute|get)
+ *  - memtap_graph_hygiene — god-node detection for graph pollution
+ *  - memtap_surprising    — discover semantically close but unlinked entity pairs
+ *  - memtap_graph_report  — comprehensive graph health report (json|markdown)
  *  - memory_recall        — OpenClaw alias for recall
  *  - memory_store         — OpenClaw alias for remember
  *  - memory_forget        — OpenClaw alias for delete
@@ -3001,6 +3010,64 @@ export default definePluginEntry({
       } catch (e: any) {
         if (cfg.debug) console.warn('[xmem] attachment prep failed:', e.message);
       }
+
+      // [v8.0] Auto-transcribe: if the captured file is audio/video, send to /v1/transcribe.
+      // Transcription text is stored as an additional memory for searchability.
+      const MEDIA_EXTS = new Set(['mp3', 'm4a', 'wav', 'flac', 'ogg', 'webm', 'mp4', 'mov', 'avi', 'mkv']);
+      const fileExt = (path.split('.').pop() || '').toLowerCase();
+      if (MEDIA_EXTS.has(fileExt)) {
+        try {
+          const fsPromises = await import('fs/promises');
+          const mediaBuf = await fsPromises.readFile(path);
+          if (mediaBuf.length <= 25 * 1024 * 1024) {
+            bbFetch(cfg, `${baseUrl(cfg)}/transcribe`, {
+              method: 'POST',
+              body: JSON.stringify({
+                data_base64: mediaBuf.toString('base64'),
+                filename: path.split('/').pop() || path,
+              }),
+            }).then((result: any) => {
+              if (result?.text) {
+                // Store the transcription as a memory
+                bbFetch(cfg, `${baseUrl(cfg)}/capture`, {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    agent: currentAgent,
+                    conversation: {
+                      userMessage: `[Auto-transcribed from ${path.split('/').pop()}]`,
+                      assistantMessage: result.text,
+                      context: { source: 'auto-transcribe', file: path, timestamp: new Date().toISOString() },
+                    },
+                  }),
+                }).catch(() => {});
+                if (cfg.debug) console.log(`[xmem] auto-transcribed ${path} (${result.durationSeconds || '?'}s)`);
+              }
+            }).catch((err: any) => {
+              if (cfg.debug) console.warn('[xmem] auto-transcribe failed:', err.message);
+            });
+          }
+        } catch (e: any) {
+          if (cfg.debug) console.warn('[xmem] auto-transcribe read failed:', e.message);
+        }
+      }
+
+      // [v8.0] AST-aware capture: for code files, additionally extract symbols via /v1/code/symbols.
+      // Falls back silently to regex-only extraction if server endpoint is unavailable.
+      const CODE_EXTS = new Set(['ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'java', 'rb', 'cpp', 'c', 'cs', 'swift', 'kt']);
+      if (CODE_EXTS.has(fileExt) && content.length > 0) {
+        bbFetch(cfg, `${baseUrl(cfg)}/code/symbols`, {
+          method: 'POST',
+          body: JSON.stringify({ content, language: fileExt }),
+        }).then((result: any) => {
+          const symbols = result?.symbols || [];
+          if (symbols.length > 0 && cfg.debug) {
+            console.log(`[xmem] AST extracted ${symbols.length} symbols from ${path}`);
+          }
+          // Symbols are stored server-side as part of the code index — no additional capture needed.
+        }).catch(() => {
+          // Graceful degradation: regex fallback for extraction still works via /artifacts.
+        });
+      }
     } catch (err: any) {
       if (getConfig(api).debug) console.warn('[memtap] tool_execution_end error:', err.message);
     }
@@ -4298,6 +4365,402 @@ async function neuralMaintenance() {
       console.log(`  "${msg}" → ${result.hasIntent ? `${result.intentType} (${result.matchedPattern})` : 'no intent'}`);
     });
   }
+
+  // ── Tool: memtap_code (AST Code Analysis) ──────────────────────────────────
+  // v8.0: Wraps /v1/code/* endpoints for AST-based symbol and call extraction.
+
+  api.registerTool({
+    name: 'memtap_code',
+    description:
+      'AST-based code analysis: list supported languages, get file stats, extract symbols, or trace call edges.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['languages', 'stats', 'symbols', 'calls'],
+          description: 'Action: languages (list supported), stats (file metrics), symbols (extract functions/classes/vars), calls (trace call graph edges)',
+        },
+        filePath: {
+          type: 'string',
+          description: 'Path to a local source file (for symbols/calls actions). Reads and sends content automatically.',
+        },
+        content: {
+          type: 'string',
+          description: 'Raw source code (alternative to filePath)',
+        },
+        language: {
+          type: 'string',
+          description: 'Language hint when using content instead of filePath (e.g. "typescript", "python")',
+        },
+      },
+      required: ['action'],
+    },
+    async execute(_id: string, params: { action: string; filePath?: string; content?: string; language?: string }) {
+      const cfg = getConfig(api);
+      const base = baseUrl(cfg);
+
+      try {
+        switch (params.action) {
+          case 'languages': {
+            const data = await bbFetch(cfg, `${base}/code/languages`);
+            const langs = data.languages || data;
+            return { content: [{ type: 'text', text: `Supported languages:\n${Array.isArray(langs) ? langs.join(', ') : JSON.stringify(langs, null, 2)}` }] };
+          }
+
+          case 'stats': {
+            const data = await bbFetch(cfg, `${base}/code/stats`);
+            return { content: [{ type: 'text', text: `Code stats:\n${JSON.stringify(data, null, 2)}` }] };
+          }
+
+          case 'symbols': {
+            let code = params.content || '';
+            let lang = params.language || '';
+            if (!code && params.filePath) {
+              try {
+                code = fs.readFileSync(params.filePath, 'utf-8');
+                lang = lang || path.extname(params.filePath).replace('.', '');
+              } catch (err: any) {
+                return { content: [{ type: 'text', text: `Cannot read file: ${err.message}` }], isError: true };
+              }
+            }
+            if (!code) {
+              return { content: [{ type: 'text', text: 'Error: provide filePath or content for symbols extraction.' }], isError: true };
+            }
+            const data = await bbFetch(cfg, `${base}/code/symbols`, {
+              method: 'POST',
+              body: JSON.stringify({ content: code, language: lang }),
+            });
+            const symbols = data.symbols || data;
+            if (Array.isArray(symbols) && symbols.length === 0) {
+              return { content: [{ type: 'text', text: `No symbols found${params.filePath ? ` in ${params.filePath}` : ''}.` }] };
+            }
+            const lines = (Array.isArray(symbols) ? symbols : []).map((s: any) =>
+              `  ${s.kind || 'symbol'} ${s.name}${s.line ? ` (line ${s.line})` : ''}${s.params ? `(${s.params})` : ''}`
+            );
+            return { content: [{ type: 'text', text: `Symbols${params.filePath ? ` in ${params.filePath}` : ''}:\n${lines.join('\n') || JSON.stringify(symbols, null, 2)}` }] };
+          }
+
+          case 'calls': {
+            let code = params.content || '';
+            let lang = params.language || '';
+            if (!code && params.filePath) {
+              try {
+                code = fs.readFileSync(params.filePath, 'utf-8');
+                lang = lang || path.extname(params.filePath).replace('.', '');
+              } catch (err: any) {
+                return { content: [{ type: 'text', text: `Cannot read file: ${err.message}` }], isError: true };
+              }
+            }
+            if (!code) {
+              return { content: [{ type: 'text', text: 'Error: provide filePath or content for call graph extraction.' }], isError: true };
+            }
+            const data = await bbFetch(cfg, `${base}/code/calls`, {
+              method: 'POST',
+              body: JSON.stringify({ content: code, language: lang }),
+            });
+            const edges = data.edges || data.calls || data;
+            if (Array.isArray(edges) && edges.length === 0) {
+              return { content: [{ type: 'text', text: `No call edges found${params.filePath ? ` in ${params.filePath}` : ''}.` }] };
+            }
+            const lines = (Array.isArray(edges) ? edges : []).map((e: any) =>
+              `  ${e.caller || e.from} → ${e.callee || e.to}${e.line ? ` (line ${e.line})` : ''}`
+            );
+            return { content: [{ type: 'text', text: `Call graph${params.filePath ? ` for ${params.filePath}` : ''}:\n${lines.join('\n') || JSON.stringify(edges, null, 2)}` }] };
+          }
+
+          default:
+            return { content: [{ type: 'text', text: `Unknown code action: ${params.action}. Use: languages, stats, symbols, calls` }], isError: true };
+        }
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `memtap_code error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  // ── Tool: memtap_transcribe (Audio/Video Transcription) ───────────────────
+  // v8.0: Wraps POST /v1/transcribe — sends audio/video to server for transcription.
+
+  const TRANSCRIBE_SUPPORTED_EXTS = new Set(['mp3', 'm4a', 'wav', 'flac', 'ogg', 'webm', 'mp4', 'mov', 'avi', 'mkv']);
+  const TRANSCRIBE_MAX_BYTES = 25 * 1024 * 1024; // 25 MB
+
+  api.registerTool({
+    name: 'memtap_transcribe',
+    description:
+      'Transcribe an audio or video file to text. Supports mp3, m4a, wav, flac, ogg, webm, mp4, mov, avi, mkv (max 25 MB).',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        filePath: {
+          type: 'string',
+          description: 'Path to a local audio/video file to transcribe',
+        },
+        base64Data: {
+          type: 'string',
+          description: 'Base64-encoded audio/video data (alternative to filePath)',
+        },
+        filename: {
+          type: 'string',
+          description: 'Filename when using base64Data (needed for format detection)',
+        },
+        language: {
+          type: 'string',
+          description: 'Language hint (ISO 639-1, e.g. "en", "de") — optional',
+        },
+        prompt: {
+          type: 'string',
+          description: 'Optional prompt to guide transcription (e.g. proper nouns, context)',
+        },
+      },
+    },
+    async execute(_id: string, params: { filePath?: string; base64Data?: string; filename?: string; language?: string; prompt?: string }) {
+      const cfg = getConfig(api);
+      const base = baseUrl(cfg);
+
+      try {
+        let b64: string;
+        let fname: string;
+
+        if (params.filePath) {
+          // Read from disk
+          const ext = path.extname(params.filePath).replace('.', '').toLowerCase();
+          if (!TRANSCRIBE_SUPPORTED_EXTS.has(ext)) {
+            return { content: [{ type: 'text', text: `Unsupported format ".${ext}". Supported: ${[...TRANSCRIBE_SUPPORTED_EXTS].join(', ')}` }], isError: true };
+          }
+          let stat: fs.Stats;
+          try {
+            stat = fs.statSync(params.filePath);
+          } catch (err: any) {
+            return { content: [{ type: 'text', text: `Cannot access file: ${err.message}` }], isError: true };
+          }
+          if (stat.size > TRANSCRIBE_MAX_BYTES) {
+            return { content: [{ type: 'text', text: `File too large (${(stat.size / 1024 / 1024).toFixed(1)} MB). Max is 25 MB.` }], isError: true };
+          }
+          const buf = fs.readFileSync(params.filePath);
+          b64 = buf.toString('base64');
+          fname = path.basename(params.filePath);
+        } else if (params.base64Data && params.filename) {
+          b64 = params.base64Data;
+          fname = params.filename;
+          const ext = path.extname(fname).replace('.', '').toLowerCase();
+          if (!TRANSCRIBE_SUPPORTED_EXTS.has(ext)) {
+            return { content: [{ type: 'text', text: `Unsupported format ".${ext}". Supported: ${[...TRANSCRIBE_SUPPORTED_EXTS].join(', ')}` }], isError: true };
+          }
+        } else {
+          return { content: [{ type: 'text', text: 'Error: provide either filePath or both base64Data + filename.' }], isError: true };
+        }
+
+        const body: Record<string, string> = { data_base64: b64, filename: fname };
+        if (params.language) body.language = params.language;
+        if (params.prompt) body.prompt = params.prompt;
+
+        const data = await bbFetch(cfg, `${base}/transcribe`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        });
+
+        const text = data.text || '';
+        const lang = data.language || params.language || '?';
+        const dur = data.durationSeconds != null ? `${data.durationSeconds}s` : '?';
+        const cost = data.costUsd != null ? `$${data.costUsd.toFixed(4)}` : '';
+
+        return { content: [{ type: 'text', text: `🎙️ Transcription of ${fname} (${lang}, ${dur}${cost ? ', ' + cost : ''}):\n\n${text}` }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `memtap_transcribe error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  // ── Tool: memtap_communities (Louvain Community Detection) ────────────────
+  // v8.0: Wraps /v1/graph/communities endpoints.
+
+  api.registerTool({
+    name: 'memtap_communities',
+    description:
+      'Detect and browse memory graph communities (clusters of related entities). Actions: list, compute, get.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'compute', 'get'],
+          description: 'Action: list (show communities), compute (trigger Louvain recompute), get (specific community by id)',
+        },
+        communityId: {
+          type: 'string',
+          description: 'Community ID (for get action)',
+        },
+      },
+      required: ['action'],
+    },
+    async execute(_id: string, params: { action: string; communityId?: string }) {
+      const cfg = getConfig(api);
+      const base = baseUrl(cfg);
+
+      try {
+        switch (params.action) {
+          case 'list': {
+            const data = await bbFetch(cfg, `${base}/graph/communities`);
+            const communities = data.communities || data;
+            if (Array.isArray(communities) && communities.length === 0) {
+              return { content: [{ type: 'text', text: 'No communities detected yet. Run compute first.' }] };
+            }
+            const lines = (Array.isArray(communities) ? communities : []).map((c: any) =>
+              `  #${c.id}: ${c.memberCount || c.members?.length || '?'} members${c.label ? ` — ${c.label}` : ''}`
+            );
+            return { content: [{ type: 'text', text: `Graph communities (${lines.length}):\n${lines.join('\n') || JSON.stringify(communities, null, 2)}` }] };
+          }
+
+          case 'compute': {
+            const data = await bbFetch(cfg, `${base}/graph/communities/compute`, { method: 'POST' });
+            const count = data.communityCount ?? data.communities?.length ?? '?';
+            return { content: [{ type: 'text', text: `✅ Community detection complete. Found ${count} communities.${data.elapsed ? ` (${data.elapsed}ms)` : ''}` }] };
+          }
+
+          case 'get': {
+            if (!params.communityId) {
+              return { content: [{ type: 'text', text: 'Error: communityId required for get action.' }], isError: true };
+            }
+            const data = await bbFetch(cfg, `${base}/graph/communities/${encodeURIComponent(params.communityId)}`);
+            const members = data.members || [];
+            const memberList = members.map((m: any) => `  • ${m.name || m.id || m}`).join('\n');
+            return { content: [{ type: 'text', text: `Community ${params.communityId}${data.label ? ` — ${data.label}` : ''}:\nMembers (${members.length}):\n${memberList || '(none)'}` }] };
+          }
+
+          default:
+            return { content: [{ type: 'text', text: `Unknown communities action: ${params.action}. Use: list, compute, get` }], isError: true };
+        }
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `memtap_communities error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  // ── Tool: memtap_graph_hygiene (God-Node Detection) ───────────────────────
+  // v8.0: Wraps GET /v1/graph/god-nodes for detecting graph pollution.
+
+  api.registerTool({
+    name: 'memtap_graph_hygiene',
+    description:
+      'Detect god-nodes (entities with suspiciously high connectivity) that may signal graph pollution.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        threshold: {
+          type: 'number',
+          description: 'Minimum edge count to flag as god-node (default: server-defined)',
+        },
+        limit: {
+          type: 'number',
+          description: 'Max results to return (default: server-defined)',
+        },
+      },
+    },
+    async execute(_id: string, params: { threshold?: number; limit?: number }) {
+      const cfg = getConfig(api);
+      const base = baseUrl(cfg);
+
+      try {
+        const qs = new URLSearchParams();
+        if (params.threshold != null) qs.set('threshold', String(params.threshold));
+        if (params.limit != null) qs.set('limit', String(params.limit));
+        const qsStr = qs.toString();
+        const data = await bbFetch(cfg, `${base}/graph/god-nodes${qsStr ? '?' + qsStr : ''}`);
+        const nodes = data.nodes || data.godNodes || data;
+
+        if (Array.isArray(nodes) && nodes.length === 0) {
+          return { content: [{ type: 'text', text: '✅ No god-nodes detected — graph looks healthy.' }] };
+        }
+        const lines = (Array.isArray(nodes) ? nodes : []).map((n: any) =>
+          `  ⚠️ ${n.name || n.entity || n.id} — ${n.degree || n.edgeCount || '?'} edges${n.types ? ` (${n.types.join(', ')})` : ''}`
+        );
+        return { content: [{ type: 'text', text: `God-nodes detected (${lines.length}):\n${lines.join('\n') || JSON.stringify(nodes, null, 2)}\n\nThese over-connected entities may add noise. Consider merging or splitting them.` }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `memtap_graph_hygiene error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  // ── Tool: memtap_surprising (Surprising Connections) ──────────────────────
+  // v8.0: Wraps GET /v1/graph/surprising-connections — embedding-close but graph-distant pairs.
+
+  api.registerTool({
+    name: 'memtap_surprising',
+    description:
+      'Discover surprising connections: entity pairs that are semantically similar but not connected in the graph.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        limit: {
+          type: 'number',
+          description: 'Max pairs to return (default: server-defined)',
+        },
+      },
+    },
+    async execute(_id: string, params: { limit?: number }) {
+      const cfg = getConfig(api);
+      const base = baseUrl(cfg);
+
+      try {
+        const qs = params.limit ? `?limit=${params.limit}` : '';
+        const data = await bbFetch(cfg, `${base}/graph/surprising-connections${qs}`);
+        const pairs = data.pairs || data.connections || data;
+
+        if (Array.isArray(pairs) && pairs.length === 0) {
+          return { content: [{ type: 'text', text: 'No surprising connections found. Your graph is well-connected!' }] };
+        }
+        const lines = (Array.isArray(pairs) ? pairs : []).map((p: any) =>
+          `  🔗 ${p.entityA || p.from} ↔ ${p.entityB || p.to} (similarity: ${p.similarity != null ? (p.similarity * 100).toFixed(0) + '%' : '?'})`
+        );
+        return { content: [{ type: 'text', text: `Surprising connections (${lines.length}):\n${lines.join('\n') || JSON.stringify(pairs, null, 2)}\n\nThese entities are semantically close but have no graph edge. Consider linking them.` }] };
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `memtap_surprising error: ${err.message}` }], isError: true };
+      }
+    },
+  });
+
+  // ── Tool: memtap_graph_report (Full Graph Health Report) ──────────────────
+  // v8.0: Wraps GET /v1/graph/report and /v1/graph/report/markdown.
+
+  api.registerTool({
+    name: 'memtap_graph_report',
+    description:
+      'Generate a comprehensive graph health report: entity/edge counts, community structure, density, god-nodes.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        format: {
+          type: 'string',
+          enum: ['json', 'markdown'],
+          description: 'Output format (default: markdown)',
+        },
+      },
+    },
+    async execute(_id: string, params: { format?: string }) {
+      const cfg = getConfig(api);
+      const base = baseUrl(cfg);
+      const fmt = params.format || 'markdown';
+
+      try {
+        if (fmt === 'markdown') {
+          const data = await bbFetch(cfg, `${base}/graph/report/markdown`);
+          const md = data.markdown || data.report || (typeof data === 'string' ? data : JSON.stringify(data, null, 2));
+          return { content: [{ type: 'text', text: md }] };
+        } else {
+          const data = await bbFetch(cfg, `${base}/graph/report`);
+          return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
+        }
+      } catch (err: any) {
+        return { content: [{ type: 'text', text: `memtap_graph_report error: ${err.message}` }], isError: true };
+      }
+    },
+  });
 
   // ── OpenClaw Standard Memory Tool Aliases ──────────────────────────────────
   // OpenClaw expects memory_recall, memory_store, memory_forget for the memory slot.

@@ -25,6 +25,25 @@ openclaw gateway restart
 
 That's it. Your agent now has memory.
 
+## What's New in v8.0 — "AST & Intelligence"
+
+Six new tools exposing xmem server v8 features:
+
+| Tool | Description |
+|------|-------------|
+| `memtap_code` | AST-based code analysis — extract symbols and call graphs from source files |
+| `memtap_transcribe` | Transcribe audio/video files (mp3, m4a, wav, mp4, etc.) to text |
+| `memtap_communities` | Louvain community detection — discover entity clusters in the graph |
+| `memtap_graph_hygiene` | Detect god-nodes (over-connected entities) that pollute the graph |
+| `memtap_surprising` | Find surprising connections: semantically close but unlinked entity pairs |
+| `memtap_graph_report` | Full graph health report (entity counts, density, communities, etc.) |
+
+**Hook enhancements:**
+- Audio/video files captured by the agent are **auto-transcribed** and stored as searchable memories
+- Code files are analyzed via **AST endpoint** for richer symbol extraction (regex fallback preserved)
+
+All v7.4 features (SHA-cache, .xmemignore) remain fully backward compatible.
+
 ## What's New in v7.4 — "Cache & Ignore"
 
 - **Persistent SHA256 cache** (`.xmem-hashes.json` at workspace root) — re-scans skip unchanged files, saving ~80–90% of requests when re-onboarding.
@@ -34,7 +53,7 @@ That's it. Your agent now has memory.
 
 ## What It Does
 
-### 14 Tools
+### 20 Tools
 
 | Tool | Description |
 |------|-------------|
@@ -52,6 +71,12 @@ That's it. Your agent now has memory.
 | `memtap_monitor` | Neural performance monitoring and analytics |
 | `memtap_alerts` | Anomaly detection and alerting system |
 | `memtap_dashboard` | Comprehensive system overview dashboard |
+| `memtap_code` | AST code analysis: symbols, call graphs, language stats |
+| `memtap_transcribe` | Audio/video transcription to text |
+| `memtap_communities` | Louvain community detection in the knowledge graph |
+| `memtap_graph_hygiene` | God-node detection for graph health |
+| `memtap_surprising` | Discover surprising unlinked connections |
+| `memtap_graph_report` | Full graph health report (JSON or Markdown) |
 
 ### 5 Hooks
 
