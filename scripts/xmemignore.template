@@ -1,0 +1,35 @@
+# .xmemignore — exclude paths from xmem workspace scan
+# Syntax: same as .gitignore (supports negation with !)
+# Place this file at your workspace root (next to SOUL.md).
+
+# Build outputs
+dist/
+build/
+out/
+.next/
+.nuxt/
+
+# Dependencies
+node_modules/
+vendor/
+
+# Coverage & cache
+coverage/
+.cache/
+.parcel-cache/
+.turbo/
+
+# Secrets — these are also filtered by existing secret detection, belt and suspenders
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# xmem itself
+.xmem-hashes.json
+
+# Common junk
+.DS_Store
+Thumbs.db
+*.log
