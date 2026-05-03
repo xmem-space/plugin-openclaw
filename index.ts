@@ -53,9 +53,9 @@ import * as crypto from 'crypto';
 
 // [v7.2] Per-agent Space/Key override for Multi-Agent-on-one-Instance setups.
 //   agents: {
-//     "memtap":      { "apiKey": "mt_live_AAA...", "serverUrl": "https://..." },
-//     "psiclips":    { "apiKey": "mt_live_BBB..." },
-//     "content-bot": { "apiKey": "mt_live_CCC..." }
+//     "memtap":      { "apiKey": "xm_live_AAA...", "serverUrl": "https://..." },
+//     "psiclips":    { "apiKey": "xm_live_BBB..." },
+//     "content-bot": { "apiKey": "xm_live_CCC..." }
 //   }
 // If no per-agent entry exists, plugin falls back to top-level apiKey/serverUrl.
 interface MemTapAgentOverride {
