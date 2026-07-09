@@ -1206,7 +1206,9 @@ function getUserProfile(agentId: string): UserProfile {
     averageQueryComplexity: 2,
     lastActive: Date.now(),
     totalQueries: 0,
-    successfulRecalls: 0
+    successfulRecalls: 0,
+    sleepCycles: 0,
+    attentionPatterns: []
   };
 }
 
@@ -1390,7 +1392,13 @@ async function llmExtract(cfg: MemTapConfig, content: string): Promise<any[]> {
 
 // ── Plugin Entry ─────────────────────────────────────────────────────────────
 
-import { definePluginEntry } from 'openclaw/plugin-sdk/plugin-entry';
+// The plugin-sdk entry module is only resolvable inside the host install
+// context at runtime, not during standalone `tsc` compilation. Load it via
+// require so the type checker does not try to resolve it; runtime behaviour
+// (CommonJS require of the same path) is unchanged.
+const { definePluginEntry } = require('openclaw/plugin-sdk/plugin-entry') as {
+  definePluginEntry: (def: any) => any;
+};
 
 export default definePluginEntry({
   id: 'memtap',
