@@ -3086,6 +3086,29 @@ export default definePluginEntry({
   // This avoids the "assistant message prefill" error on Opus via OpenRouter.
 
   const RECALL_TIMEOUT_MS = 8000;
+  // [v8.1] Relevance gate: keep only memories whose fused score is at least this
+  // fraction of the top hit. Prevents forcing weak/irrelevant recalls (aha-killers).
+  const RECALL_REL_GATE = parseFloat(process.env.XMEM_RECALL_REL_GATE || '0.55');
+  // [v8.1] Hard cap on how many memories we inject per turn.
+  const RECALL_MAX_INJECT = parseInt(process.env.XMEM_RECALL_MAX_INJECT || '5', 10);
+
+  // [v8.1] Human-friendly "how long ago" label from an ISO timestamp. Powers the
+  // visible temporal recall ("~2 months ago") that is xmem's UX differentiator.
+  function formatAge(iso?: string): string {
+    if (!iso) return '';
+    const then = new Date(iso).getTime();
+    if (isNaN(then)) return '';
+    const secs = Math.max(0, (Date.now() - then) / 1000);
+    const days = secs / 86400;
+    if (secs < 90) return 'just now';
+    if (secs < 3600) return `~${Math.round(secs / 60)} minutes ago`;
+    if (secs < 86400) return `~${Math.round(secs / 3600)} hours ago`;
+    if (days < 14) return `~${Math.round(days)} days ago`;
+    if (days < 60) return `~${Math.round(days / 7)} weeks ago`;
+    if (days < 365) return `~${Math.round(days / 30)} months ago`;
+    const years = days / 365;
+    return years < 2 ? '~1 year ago' : `~${Math.round(years)} years ago`;
+  }
 
   api.on('before_prompt_build', async (event: any, ctx: any) => {
     const baseCfg = getConfig(api);
@@ -3108,20 +3131,53 @@ export default definePluginEntry({
     const recallWork = async () => {
       try {
         const query = prompt.slice(0, 500); // Limit query length
-        const res = await bbFetch(cfg, `${baseUrl(cfg)}/recall?q=${encodeURIComponent(query)}&agent=${currentAgent}&limit=5`);
-        const memories = res.memories || res.results || res || [];
-        const validMemories = Array.isArray(memories) ? memories.filter((m: any) => m.content || m.summary) : [];
+        // [v8.1] Use the superior multi-signal fused endpoint (BM25 + importance +
+        // recency + GRAPH-PROXIMITY) instead of plain /recall. Superseded facts are
+        // filtered server-side (P2.4) so we never surface outdated memories.
+        let res: any;
+        try {
+          res = await bbFetch(cfg, `${baseUrl(cfg)}/recall/fused`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ q: query, agent: currentAgent, limit: 6, maxDepth: 2 }),
+          });
+        } catch {
+          // Fallback to classic recall if /fused is unavailable (older server).
+          res = await bbFetch(cfg, `${baseUrl(cfg)}/recall?q=${encodeURIComponent(query)}&agent=${currentAgent}&limit=6`);
+        }
+        const memories = res.results || res.memories || res || [];
+        let validMemories = Array.isArray(memories) ? memories.filter((m: any) => m.content || m.summary) : [];
+
+        // [v8.1] Relevance gate: only keep memories that clearly matched. `/recall/fused`
+        // returns a fused score in [0,1]; classic /recall returns a raw BM25*importance
+        // score. Gate relative to the top hit so we adapt to either scale, and never
+        // inject weak matches that would produce forced/aha-killing references.
+        if (validMemories.length > 0 && typeof validMemories[0].score === 'number') {
+          const top = Math.max(...validMemories.map((m: any) => m.score || 0), 0.0001);
+          validMemories = validMemories.filter((m: any) => (m.score || 0) >= top * RECALL_REL_GATE);
+        }
+        validMemories = validMemories.slice(0, RECALL_MAX_INJECT);
 
         if (validMemories.length === 0) return undefined;
 
-        const memoryContext = validMemories.map((m: any) =>
-          `- [${m.type || 'memory'}] ${m.content || m.summary}${m.tags?.length ? ` [${m.tags.join(', ')}]` : ''}`
-        ).join('\n');
+        const memoryContext = validMemories.map((m: any) => {
+          const age = formatAge(m.created || m.created_at);
+          const label = m.type || 'memory';
+          const text = m.summary || m.content;
+          const tags = m.tags?.length ? ` [${m.tags.join(', ')}]` : '';
+          return `- [${label}${age ? ` · ${age}` : ''}] ${text}${tags}`;
+        }).join('\n');
 
         console.log(`[memtap] before_prompt_build: injecting ${validMemories.length} memories as system context`);
 
         return {
-          prependContext: `<memtap-memories>\nRelevant memories from your long-term knowledge graph:\n${memoryContext}\n</memtap-memories>`
+          prependContext:
+            `<xmem-memories>\n` +
+            `The following are relevant memories from YOUR long-term memory (via xmem), with how long ago each was recorded.\n` +
+            `If any directly informs the user's question, acknowledge it naturally in your reply — e.g. "Based on what we worked out ~2 months ago, ...". ` +
+            `Only do this when a memory genuinely informs the answer; never force it or invent connections.\n\n` +
+            `${memoryContext}\n` +
+            `</xmem-memories>`
         };
       } catch (err: any) {
         console.warn(`[memtap] before_prompt_build recall failed: ${err.message}`);
