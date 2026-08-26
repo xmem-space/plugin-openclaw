@@ -1,5 +1,9 @@
 /**
  * xmem — Graph-based Long-Term Memory Plugin for OpenClaw
+ * v8.0.3 "Hardening" — AbortController timeouts (20s) on the two direct LLM
+ *                      fetch calls (llmExtract + resolve-contradictions) so a
+ *                      busy/blocked local gateway LLM can never hang an agent
+ *                      run. Matches the existing 30s bbFetch protection.
  * v8.0.0 "AST & Intelligence" — AST code analysis, audio/video transcription,
  *                                community detection, god-node hygiene, surprising
  *                                connections, and full graph health reports.
@@ -1363,18 +1367,30 @@ async function llmExtract(cfg: MemTapConfig, content: string): Promise<any[]> {
   const llmUrl = cfg.llmUrl || 'http://127.0.0.1:18789/v1/chat/completions';
   const model = cfg.llmModel || 'anthropic/claude-sonnet-4-20250514';
 
-  const res = await fetch(llmUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model,
-      max_tokens: 1000,
-      messages: [
-        { role: 'system', content: EXTRACTION_PROMPT },
-        { role: 'user', content: `Assistenten-Nachricht:\n\n${content}` },
-      ],
-    }),
-  });
+  // Timeout so a busy/blocked local gateway LLM can never hang the whole
+  // agent run (capture hooks call this against 127.0.0.1:18789 — the agent's
+  // own gateway; without a timeout a stuck tool-loop deadlocks until the
+  // hard lane-timeout).
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20_000);
+  let res: Response;
+  try {
+    res = await fetch(llmUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        max_tokens: 1000,
+        messages: [
+          { role: 'system', content: EXTRACTION_PROMPT },
+          { role: 'user', content: `Assistenten-Nachricht:\n\n${content}` },
+        ],
+      }),
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
 
   if (!res.ok) throw new Error(`LLM ${res.status}`);
   const data = await res.json();
@@ -2329,18 +2345,28 @@ export default definePluginEntry({
               try {
                 const llmUrl = cfg.llmUrl || 'http://127.0.0.1:18789/v1/chat/completions';
                 const model = cfg.llmModel || 'anthropic/claude-sonnet-4-20250514';
-                const llmRes = await fetch(llmUrl, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    model,
-                    max_tokens: 500,
-                    messages: [
-                      { role: 'system', content: 'You resolve contradictions between two memories. Decide which is more current/accurate. Respond with JSON: {"keep": 1 or 2, "reason": "short reason"}' },
-                      { role: 'user', content: `Memory 1: ${m1Summary}\nMemory 2: ${m2Summary}` },
-                    ],
-                  }),
-                });
+                // Timeout: a busy/blocked local gateway LLM must never hang
+                // the maintenance loop (same protection as bbFetch/llmExtract).
+                const llmController = new AbortController();
+                const llmTimeout = setTimeout(() => llmController.abort(), 20_000);
+                let llmRes: Response;
+                try {
+                  llmRes = await fetch(llmUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: llmController.signal,
+                    body: JSON.stringify({
+                      model,
+                      max_tokens: 500,
+                      messages: [
+                        { role: 'system', content: 'You resolve contradictions between two memories. Decide which is more current/accurate. Respond with JSON: {"keep": 1 or 2, "reason": "short reason"}' },
+                        { role: 'user', content: `Memory 1: ${m1Summary}\nMemory 2: ${m2Summary}` },
+                      ],
+                    }),
+                  });
+                } finally {
+                  clearTimeout(llmTimeout);
+                }
                 if (!llmRes.ok) continue;
                 const llmData = await llmRes.json();
                 const text = llmData.choices?.[0]?.message?.content?.trim() || '';
