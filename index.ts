@@ -1,5 +1,7 @@
 /**
  * xmem — Graph-based Long-Term Memory Plugin for OpenClaw
+ * v8.1.0 "Cold-start fix" — scan-root guard (never deep-scan home/system dirs),
+ *   non-blocking onboarding check (8s timeout, fail-open), per-call bbFetch timeout.
  * v8.0.3 "Hardening" — AbortController timeouts (20s) on the two direct LLM
  *                      fetch calls (llmExtract + resolve-contradictions) so a
  *                      busy/blocked local gateway LLM can never hang an agent
@@ -51,6 +53,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'os';
 import * as crypto from 'crypto';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -142,7 +145,7 @@ function resolveAgentId(event: any, cfg: MemTapConfig, api: any): string {
   return agentId(cfg, api);
 }
 
-async function bbFetch(cfg: MemTapConfig, url: string, opts: RequestInit = {}): Promise<any> {
+async function bbFetch(cfg: MemTapConfig, url: string, opts: RequestInit & { timeoutMs?: number } = {}): Promise<any> {
   const headers: any = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
 
   // Add API key authentication if available
@@ -150,9 +153,12 @@ async function bbFetch(cfg: MemTapConfig, url: string, opts: RequestInit = {}): 
     headers['Authorization'] = `Bearer ${cfg.apiKey}`;
   }
 
-  // Timeout after 30 seconds to avoid hanging on unreachable servers
+  // [v8.1] Per-call timeout override. Default 30s for general calls, but
+  // latency-sensitive paths (onboarding check) pass a short timeout so a
+  // single slow/hanging call can never stall an agent bootstrap turn.
+  const timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : 30_000;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 30_000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   let res: Response;
   try {
@@ -466,6 +472,47 @@ function isCaptureFile(name: string): boolean {
 
 /** [v7.3] Collect all capturable files in workspace (not just .md).
  *  [v7.4] Added ignoreInstance param for .xmemignore support. */
+/**
+ * [v8.1] Guard against scanning an oversized / unsafe root (e.g. the whole
+ * home directory). A misconfigured or missing workspace context previously
+ * fell back to process.cwd(), which on some hosts is the user's entire
+ * home (/home/sebbo). Deep-scanning that on every bootstrap caused the
+ * multi-minute cold-start hangs and PayloadTooLarge floods.
+ *
+ * Returns a safe root to scan, or null if scanning should be skipped entirely.
+ */
+function resolveSafeScanRoot(rootPath: string): string | null {
+  try {
+    const resolved = path.resolve(rootPath);
+    const home = (os.homedir && os.homedir()) || process.env.HOME || '';
+    const homeResolved = home ? path.resolve(home) : '';
+
+    // Never scan the home directory itself or any ancestor of it.
+    if (homeResolved && (resolved === homeResolved || homeResolved.startsWith(resolved + path.sep))) {
+      // Prefer an explicit workspace subdir if one exists under home.
+      const candidates = [
+        path.join(homeResolved, '.openclaw', 'workspace'),
+        path.join(homeResolved, 'workspace'),
+      ];
+      for (const c of candidates) {
+        try { if (fs.statSync(c).isDirectory()) return c; } catch { /* ignore */ }
+      }
+      console.warn(`[memtap] scan-root guard: refusing to deep-scan home dir (${resolved}) and no workspace subdir found — skipping scan`);
+      return null;
+    }
+
+    // Refuse obvious system roots.
+    const forbidden = new Set(['/', '/root', '/etc', '/usr', '/var', '/tmp', '/opt', '/home']);
+    if (forbidden.has(resolved)) {
+      console.warn(`[memtap] scan-root guard: refusing to deep-scan system path (${resolved}) — skipping scan`);
+      return null;
+    }
+    return resolved;
+  } catch {
+    return rootPath;
+  }
+}
+
 function collectWorkspaceFiles(rootPath: string, maxDepth = 4, ignoreInstance?: any): string[] {
   const results: string[] = [];
   const seen = new Set<string>();
@@ -521,7 +568,9 @@ function collectWorkspaceFiles(rootPath: string, maxDepth = 4, ignoreInstance?: 
     }
   }
 
-  walk(rootPath, 0);
+  const safeRoot = resolveSafeScanRoot(rootPath);
+  if (!safeRoot) return results; // guard tripped — skip scan entirely
+  walk(safeRoot, 0);
   if (ignoreInstance && ignoredCount > 0) {
     console.log(`[memtap] .xmemignore: ${ignoredCount} paths excluded`);
   }
@@ -3271,10 +3320,27 @@ export default definePluginEntry({
         //   • multi-agent Space routing (each agent writes to its own key)
         const ONBOARD_MARKER = 'system:onboarded-v7.3';
         console.log(`[memtap] bootstrap: checking onboarded status (${ONBOARD_MARKER})`);
-        const searchRes = await bbFetch(cfg, `${baseUrl(cfg)}/memories?tags=${ONBOARD_MARKER}&agent=${currentAgent}&limit=1`);
-        const memories = searchRes.memories || searchRes.results || searchRes || [];
-        const isOnboarded = Array.isArray(memories) && memories.length > 0 &&
-          (memories[0].tags || []).includes(ONBOARD_MARKER);
+
+        // [v8.1] Non-blocking onboarding check with a short 8s timeout. A slow or
+        // hanging onboarding endpoint must NEVER stall an agent bootstrap turn.
+        // On timeout/error we treat the agent as "already onboarded" (skip the
+        // expensive deep-scan) rather than re-running the full workspace scan on
+        // every single bootstrap — that was the root cause of the multi-minute
+        // cold-start hangs reported on psiBot/psiphone.
+        let isOnboarded = false;
+        try {
+          const searchRes = await bbFetch(
+            cfg,
+            `${baseUrl(cfg)}/memories?tags=${ONBOARD_MARKER}&agent=${currentAgent}&limit=1`,
+            { timeoutMs: 8_000 },
+          );
+          const memories = searchRes.memories || searchRes.results || searchRes || [];
+          isOnboarded = Array.isArray(memories) && memories.length > 0 &&
+            (memories[0].tags || []).includes(ONBOARD_MARKER);
+        } catch (checkErr: any) {
+          console.warn(`[memtap] onboarding status check failed (${checkErr?.message || checkErr}) — skipping deep-scan for this bootstrap to avoid stalling the turn`);
+          isOnboarded = true; // fail-open: do not re-run the full workspace scan
+        }
 
         if (!isOnboarded) {
           logger.info?.(`[memtap] v7.3 deep-onboarding (agent=${currentAgent}) — full workspace scan`) ??
