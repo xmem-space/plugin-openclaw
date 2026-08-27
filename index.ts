@@ -4502,8 +4502,12 @@ async function neuralMaintenance() {
     },
   });
 
-  logger.info?.('[memtap] Plugin v7.0.0 "Deep Capture" registered: 11 tools + 6 hooks (capture, llm_io, artifact, onboard, dream, recall)') ??
-    console.log('[memtap] Plugin v7.0.0 "Deep Capture" registered: 11 tools + 6 hooks (capture, llm_io, artifact, onboard, dream, recall)');
+  // [v8.1.1] Read version dynamically from package.json so the banner never
+  // drifts from the published version again (was hardcoded to v7.0.0).
+  let __pkgVersion = 'unknown';
+  try { __pkgVersion = require('./package.json').version || __pkgVersion; } catch { /* ignore */ }
+  const __banner = `[memtap] Plugin v${__pkgVersion} "Deep Capture" registered: 15 tools + 6 hooks (capture, llm_io, artifact, onboard, dream, recall)`;
+  logger.info?.(__banner) ?? console.log(__banner);
 
   // Test memory intent detection on startup
   const testMessages = [
