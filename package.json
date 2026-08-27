@@ -1,6 +1,6 @@
 {
   "name": "@xmem.space/openclaw-plugin",
-  "version": "8.1.2",
+  "version": "8.1.3",
   "description": "OpenClaw collector plugin for xmem — graph-based long-term memory for AI agents. Deep workspace capture (all relevant file types, 4 levels deep, periodic re-scan every 2h). Multi-agent aware with per-agent Space/Key routing. Triple-ingest (artifacts + attachments + graph). Auto-capture hooks, onboarding, and dream mode.",
   "keywords": [
     "openclaw",
