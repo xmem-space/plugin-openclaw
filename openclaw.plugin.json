@@ -3,9 +3,9 @@
   "name": "xmem",
   "kind": "tool",
   "postInstall": {
-    "message": "xmem installed! Enable the plugin via plugins.allow (NOT tools.allow):\n\n  plugins: { allow: [\"memtap\"] }\n\nIMPORTANT: Do NOT put \"memtap\" into tools.allow. tools.allow is an exclusive tool whitelist \u2014 setting it to [\"memtap\"] removes ALL other tools (message, exec, read, write, \u2026) and the agent goes silent. Leave tools.allow unset, or if you must use it, include your standard tools alongside the memtap_* tools.\n\nThen configure your API key:\n\n  plugins.entries.memtap.config.apiKey: \"xm_live_xxx\"\n\nGet your key at https://xmem.space/dashboard"
+    "message": "xmem installed! Enable the plugin via plugins.allow (NOT tools.allow):\n\n  plugins: { allow: [\"memtap\"] }\n\nThe plugin id is still \"memtap\" for backward compatibility; its tools are exposed under the canonical xmem_* names (legacy memtap_* aliases still work). All xmem tools are OPTIONAL and registered automatically \u2014 you do NOT need to touch tools.allow.\n\nIMPORTANT: Never put \"memtap\" (or any plugin id) into tools.allow. tools.allow is an EXCLUSIVE tool whitelist \u2014 setting it to [\"memtap\"] removes ALL other tools (message, exec, read, write, \u2026) and every agent goes silent system-wide. Leave tools.allow unset.\n\nThen configure your API key:\n\n  plugins.entries.memtap.config.apiKey: \"xm_live_xxx\"\n\nGet your key at https://xmem.space/dashboard"
   },
-  "version": "8.1.3",
+  "version": "8.2.0",
   "contracts": {
     "tools": [
       "memtap_remember",
@@ -28,6 +28,27 @@
       "memory_forget",
       "memory_search"
     ]
+  },
+  "toolMetadata": {
+    "memtap_remember": { "optional": true },
+    "memtap_recall": { "optional": true },
+    "memtap_manage": { "optional": true },
+    "memtap_analyze": { "optional": true },
+    "memtap_graph_report": { "optional": true },
+    "memtap_graph_hygiene": { "optional": true },
+    "memtap_communities": { "optional": true },
+    "memtap_surprising": { "optional": true },
+    "memtap_intent": { "optional": true },
+    "memtap_scan": { "optional": true },
+    "memtap_files": { "optional": true },
+    "memtap_code": { "optional": true },
+    "memtap_find_in_code": { "optional": true },
+    "memtap_transcribe": { "optional": true },
+    "memtap_health": { "optional": true },
+    "memory_recall": { "optional": true },
+    "memory_store": { "optional": true },
+    "memory_forget": { "optional": true },
+    "memory_search": { "optional": true }
   },
   "description": "Graph-based long-term memory for OpenClaw agents \u2014 workspace file ingestion, scheduled dream mode, semantic recall, GraphRAG, entity management, decision tracking, neural auto-capture, implicit memory detection, intent patterns, consolidation, profiles, and adaptive decay.",
   "defaultConfig": {

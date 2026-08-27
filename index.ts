@@ -513,6 +513,12 @@ function resolveSafeScanRoot(rootPath: string): string | null {
   }
 }
 
+// [v8.2] Hard cap on files collected in a single scan. On huge workspaces
+// (botfather reported 2.0 GB / 59,153 files) an unbounded synchronous walk
+// stalls the bootstrap turn for minutes and trips the OpenClaw watchdog. We
+// stop walking once MAX_SCAN_FILES capture-eligible files are found.
+const MAX_SCAN_FILES = 2000;
+
 function collectWorkspaceFiles(rootPath: string, maxDepth = 4, ignoreInstance?: any): string[] {
   const results: string[] = [];
   const seen = new Set<string>();
@@ -565,12 +571,16 @@ function collectWorkspaceFiles(rootPath: string, maxDepth = 4, ignoreInstance?: 
       } catch { continue; }
       seen.add(full);
       results.push(full);
+      if (results.length >= MAX_SCAN_FILES) return; // [v8.2] hard cap reached
     }
   }
 
   const safeRoot = resolveSafeScanRoot(rootPath);
   if (!safeRoot) return results; // guard tripped — skip scan entirely
   walk(safeRoot, 0);
+  if (results.length >= MAX_SCAN_FILES) {
+    console.warn(`[memtap] workspace scan hit MAX_SCAN_FILES=${MAX_SCAN_FILES} cap — remaining files skipped this run (use .xmemignore to trim)`);
+  }
   if (ignoreInstance && ignoredCount > 0) {
     console.log(`[memtap] .xmemignore: ${ignoredCount} paths excluded`);
   }
@@ -1471,6 +1481,43 @@ export default definePluginEntry({
   description: 'Graph-based long-term memory for AI agents',
   register(api: any) {
   const logger = api.logger ?? console;
+
+  // [v8.2] All xmem tools are registered as OPTIONAL. This lets OpenClaw expose
+  // them additively without the user ever having to set a global tools.allow.
+  // Historically our postInstall told users to put "memtap" into tools.allow,
+  // which is an EXCLUSIVE whitelist and stripped every other tool system-wide.
+  // By marking tools optional and never touching tools.allow, the plugin can
+  // never cause a Denial-of-Tools. We wrap registerTool once so every call
+  // below inherits { optional: true } unless a call explicitly overrides it.
+  //
+  // [v8.2] ADDITIVE RENAME memtap_* -> xmem_*. The project is xmem; "memtap" is
+  // legacy naming. A hard rename would break every existing customer config
+  // (plugins.entries.memtap, tools.allow, per-agent overrides all reference the
+  // old ids). So we register each tool under BOTH names: the canonical xmem_*
+  // name and the legacy memtap_* name, sharing one implementation. Existing
+  // integrations keep working; new/visible surface is xmem_*.
+  const __rawRegisterTool = api.registerTool.bind(api);
+  const __registeredNames = new Set<string>();
+  api.registerTool = (descriptor: any, opts?: any) => {
+    const mergedOpts = { optional: true, ...(opts || {}) };
+    const legacyName: string = descriptor?.name;
+    // 1) Register under the legacy name (back-compat) unless already present.
+    if (legacyName && !__registeredNames.has(legacyName)) {
+      __registeredNames.add(legacyName);
+      __rawRegisterTool(descriptor, mergedOpts);
+    }
+    // 2) Register a canonical xmem_* alias for every memtap_* tool.
+    if (typeof legacyName === 'string' && legacyName.startsWith('memtap_')) {
+      const canonicalName = 'xmem_' + legacyName.slice('memtap_'.length);
+      if (!__registeredNames.has(canonicalName)) {
+        __registeredNames.add(canonicalName);
+        __rawRegisterTool(
+          { ...descriptor, name: canonicalName },
+          mergedOpts,
+        );
+      }
+    }
+  };
 
   // ── Tool: memtap_scan ─────────────────────────────────────────────────────
 
@@ -3318,58 +3365,67 @@ export default definePluginEntry({
         // [v7.2] Re-onboard once per agent to pick up:
         //   • attachments (blob storage) for each workspace md
         //   • multi-agent Space routing (each agent writes to its own key)
-        const ONBOARD_MARKER = 'system:onboarded-v7.3';
+        const ONBOARD_MARKER = 'system:onboarded-v8.2';
         console.log(`[memtap] bootstrap: checking onboarded status (${ONBOARD_MARKER})`);
 
-        // [v8.1] Non-blocking onboarding check with a short 8s timeout. A slow or
-        // hanging onboarding endpoint must NEVER stall an agent bootstrap turn.
-        // On timeout/error we treat the agent as "already onboarded" (skip the
-        // expensive deep-scan) rather than re-running the full workspace scan on
-        // every single bootstrap — that was the root cause of the multi-minute
-        // cold-start hangs reported on psiBot/psiphone.
+        // [v8.2] LOCAL marker-file cache. Botfather report: hitting /memories on
+        // every single bootstrap (30s timeout, 80x timeouts observed) plus a
+        // synchronous full-workspace scan (2.0 GB / 59k files) stalled every
+        // cold start for 5–6 minutes and tripped the OpenClaw watchdog. We now
+        // check a local marker file FIRST — zero network, zero scan — and only
+        // ever run onboarding ONCE per agent, fully in the background.
+        const workspaceRoot = api?.context?.workspace || process.cwd();
+        const onboardMarkerFile = path.join(
+          workspaceRoot, '.openclaw', `.xmem-onboarded-${currentAgent}`,
+        );
         let isOnboarded = false;
         try {
-          const searchRes = await bbFetch(
-            cfg,
-            `${baseUrl(cfg)}/memories?tags=${ONBOARD_MARKER}&agent=${currentAgent}&limit=1`,
-            { timeoutMs: 8_000 },
-          );
-          const memories = searchRes.memories || searchRes.results || searchRes || [];
-          isOnboarded = Array.isArray(memories) && memories.length > 0 &&
-            (memories[0].tags || []).includes(ONBOARD_MARKER);
-        } catch (checkErr: any) {
-          console.warn(`[memtap] onboarding status check failed (${checkErr?.message || checkErr}) — skipping deep-scan for this bootstrap to avoid stalling the turn`);
-          isOnboarded = true; // fail-open: do not re-run the full workspace scan
-        }
+          if (fs.existsSync(onboardMarkerFile)) {
+            const marker = fs.readFileSync(onboardMarkerFile, 'utf-8');
+            isOnboarded = marker.includes(ONBOARD_MARKER);
+          }
+        } catch { /* marker unreadable — treat as not onboarded */ }
 
         if (!isOnboarded) {
-          logger.info?.(`[memtap] v7.3 deep-onboarding (agent=${currentAgent}) — full workspace scan`) ??
-            console.log(`[memtap] v7.3 deep-onboarding (agent=${currentAgent}) — full workspace scan`);
+          // Write the marker IMMEDIATELY (before scanning) so a crash or watchdog
+          // kill can never cause an infinite re-onboarding loop. Onboarding is
+          // best-effort; the marker means "we already attempted it for this agent".
+          try {
+            fs.mkdirSync(path.dirname(onboardMarkerFile), { recursive: true });
+            fs.writeFileSync(
+              onboardMarkerFile,
+              `${ONBOARD_MARKER}\nagent=${currentAgent}\nat=${new Date().toISOString()}\n`,
+              'utf-8',
+            );
+          } catch (markerErr: any) {
+            console.warn(`[memtap] could not write onboard marker (${markerErr?.message || markerErr})`);
+          }
 
-          const workspaceRoot = api?.context?.workspace || process.cwd();
-          console.log(`[memtap] onboarding workspace root: ${workspaceRoot}`);
-          const result = await captureWorkspaceFiles(cfg, currentAgent, workspaceRoot);
-
-          await bbFetch(cfg, `${baseUrl(cfg)}/memories`, {
-            method: 'POST',
-            body: JSON.stringify({
-              content: `Onboarded v7.3 on ${new Date().toISOString()} — agent=${currentAgent}, deep-scan captured=${result.captured}, skipped=${result.skipped}, errors=${result.errors}`,
-              agent: currentAgent,
-              type: 'fact',
-              importance: 0.1,
-              tags: [ONBOARD_MARKER],
-              source: 'plugin:deep-scan',
-            }),
-          });
-
-          logger.info?.(`[memtap] v7.3 deep-onboarding complete agent=${currentAgent}: ${result.captured} captured, ${result.skipped} skipped`) ??
-            console.log(`[memtap] v7.3 deep-onboarding complete agent=${currentAgent}: ${result.captured} captured, ${result.skipped} skipped`);
-
-          // NOTE: We intentionally do NOT push a success XMEM_STATUS.md into bootstrapFiles —
-          // that risks triggering assistant-prefill errors on some LLMs (see DISABLED block below).
-          // The success state is recorded via the /memories POST above (onboard marker) so the
-          // dashboard and subsequent runs can see it. Error/missing-key paths still push status
-          // because those are failure modes the user *must* see.
+          // [v8.2] FIRE-AND-FORGET: run the deep-scan in the background. The
+          // bootstrap hook returns immediately; the scan can never block the
+          // agent's first turn. Any failure is logged, never surfaced as a hang.
+          void (async () => {
+            try {
+              logger.info?.(`[memtap] v8.2 background onboarding (agent=${currentAgent}) — workspace scan (root=${workspaceRoot})`) ??
+                console.log(`[memtap] v8.2 background onboarding (agent=${currentAgent}) — workspace scan (root=${workspaceRoot})`);
+              const result = await captureWorkspaceFiles(cfg, currentAgent, workspaceRoot);
+              await bbFetch(cfg, `${baseUrl(cfg)}/memories`, {
+                method: 'POST',
+                body: JSON.stringify({
+                  content: `Onboarded v8.2 on ${new Date().toISOString()} — agent=${currentAgent}, background-scan captured=${result.captured}, skipped=${result.skipped}, errors=${result.errors}`,
+                  agent: currentAgent,
+                  type: 'fact',
+                  importance: 0.1,
+                  tags: [ONBOARD_MARKER],
+                  source: 'plugin:background-scan',
+                }),
+              }).catch(() => { /* server marker is best-effort; local marker is authoritative */ });
+              logger.info?.(`[memtap] v8.2 background onboarding complete agent=${currentAgent}: ${result.captured} captured, ${result.skipped} skipped`) ??
+                console.log(`[memtap] v8.2 background onboarding complete agent=${currentAgent}: ${result.captured} captured, ${result.skipped} skipped`);
+            } catch (bgErr: any) {
+              console.warn(`[memtap] background onboarding failed (agent=${currentAgent}): ${bgErr?.message || bgErr}`);
+            }
+          })();
         }
       } catch (err: any) {
         logger.warn?.(`[memtap] Auto-onboarding failed: ${err.message}`) ??
