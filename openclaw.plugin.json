@@ -2,6 +2,11 @@
   "id": "memtap",
   "name": "xmem",
   "kind": "tool",
+  "icon": "https://xmem.space/apple-touch-icon.png",
+  "catalog": {
+    "featured": true,
+    "order": 10
+  },
   "postInstall": {
     "message": "xmem installed! Enable the plugin via plugins.allow (NOT tools.allow):\n\n  plugins: { allow: [\"memtap\"] }\n\nThe plugin id is still \"memtap\" for backward compatibility; its tools are exposed under the canonical xmem_* names (legacy memtap_* aliases still work). All xmem tools are OPTIONAL and registered automatically \u2014 you do NOT need to touch tools.allow.\n\nIMPORTANT: Never put \"memtap\" (or any plugin id) into tools.allow. tools.allow is an EXCLUSIVE tool whitelist \u2014 setting it to [\"memtap\"] removes ALL other tools (message, exec, read, write, \u2026) and every agent goes silent system-wide. Leave tools.allow unset.\n\nThen configure your API key:\n\n  plugins.entries.memtap.config.apiKey: \"xm_live_xxx\"\n\nGet your key at https://xmem.space/dashboard"
   },
