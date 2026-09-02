@@ -3325,10 +3325,10 @@ export default definePluginEntry({
 
   // ── Hook: Auto-Onboarding & Instructions (agent:bootstrap) ────────────────
 
-  api.registerHook(
-    'agent:bootstrap',
+  api.on(
+    'session_start',
     async (event: any) => {
-      console.log('[memtap] agent:bootstrap hook FIRED');
+      console.log('[memtap] session_start hook FIRED');
       const baseCfg = getConfig(api);
       // [v7.2] Use event-provided agentId so each agent on a multi-agent instance
       // gets its own Space/Key (if configured) and its own memory graph.
@@ -3483,10 +3483,6 @@ You have a persistent knowledge graph powered by xmem. Use it actively!
         source: 'memtap-instructions',
       });
     */
-    },
-    {
-      name: 'memtap.bootstrap-onboard',
-      description: 'Auto-onboarding with workspace MD scraping and instructions injection',
     }
   );
 
