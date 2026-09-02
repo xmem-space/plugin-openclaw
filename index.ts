@@ -2803,7 +2803,7 @@ export default definePluginEntry({
   let onboardingChecked = false;
 
   api.registerHook(
-    'message:received',
+    'message_received',
     async (event: any) => {
       console.log('[memtap] message:received hook FIRED, ctx keys:', Object.keys(event?.context || {}).join(','));
       const cfg = getConfig(api);
@@ -2859,7 +2859,7 @@ export default definePluginEntry({
 
   // Capture assistant's outbound reply (pair with buffered user message, then POST to /capture)
   api.registerHook(
-    'message:sent',
+    'message_sent',
     async (event: any) => {
       console.log('[memtap] message:sent hook FIRED, ctx keys:', Object.keys(event?.context || {}).join(','));
       const cfg = getConfig(api);
@@ -3502,7 +3502,7 @@ You have a persistent knowledge graph powered by xmem. Use it actively!
   const RESCAN_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2 hours
 
   api.registerHook(
-    'periodic',
+    'heartbeat',
     async (event: any) => {
       const baseCfg = getConfig(api);
       // [v7.3] Use event-provided agent if present (same pattern as other hooks).
