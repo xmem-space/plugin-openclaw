@@ -2713,7 +2713,7 @@ exports.default = definePluginEntry({
                 return true;
             return ARTIFACT_BLOCK_PATTERNS.some(re => re.test(path));
         }
-        api.on('tool_execution_end', async (event, ctx) => {
+        api.on('after_tool_call', async (event, ctx) => {
             try {
                 const baseCfg = getConfig(api);
                 const c = ctx || event?.context || {};
@@ -3138,7 +3138,7 @@ exports.default = definePluginEntry({
         // RESCAN_INTERVAL_MS). Per-agent so each Space gets its own rescan cadence.
         const lastRescanAt = new Map();
         const RESCAN_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2 hours
-        api.on('heartbeat', async (event) => {
+        api.on('heartbeat_prompt_contribution', async (event) => {
             const baseCfg = getConfig(api);
             // [v7.3] Use event-provided agent if present (same pattern as other hooks).
             const currentAgentId = resolveAgentId(event, baseCfg, api);

@@ -3063,7 +3063,7 @@ export default definePluginEntry({
     return ARTIFACT_BLOCK_PATTERNS.some(re => re.test(path));
   }
 
-  api.on('tool_execution_end', async (event: any, ctx: any) => {
+  api.on('after_tool_call', async (event: any, ctx: any) => {
     try {
       const baseCfg = getConfig(api);
       const c = ctx || event?.context || {};
@@ -3494,7 +3494,7 @@ You have a persistent knowledge graph powered by xmem. Use it actively!
   const RESCAN_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2 hours
 
   api.on(
-    'heartbeat',
+    'heartbeat_prompt_contribution',
     async (event: any) => {
       const baseCfg = getConfig(api);
       // [v7.3] Use event-provided agent if present (same pattern as other hooks).
