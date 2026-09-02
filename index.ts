@@ -2802,10 +2802,10 @@ export default definePluginEntry({
   // Track onboarding status in-memory (checked once per gateway lifecycle)
   let onboardingChecked = false;
 
-  api.registerHook(
+  api.on(
     'message_received',
     async (event: any) => {
-      console.log('[memtap] message:received hook FIRED, ctx keys:', Object.keys(event?.context || {}).join(','));
+      console.log('[memtap] message_received hook FIRED, ctx keys:', Object.keys(event?.context || {}).join(','));
       const cfg = getConfig(api);
 
       // [v6.0] Onboarding moved to agent:bootstrap (single canonical location).
@@ -2850,18 +2850,14 @@ export default definePluginEntry({
       if (!cfg.captureEnabled && !cfg.autoCapture && !intentResult.hasIntent) return;
 
       buf.push(bufferEntry);
-    },
-    {
-      name: 'memtap.capture-inbound',
-      description: 'Buffer inbound user messages for capture pairing',
     }
   );
 
   // Capture assistant's outbound reply (pair with buffered user message, then POST to /capture)
-  api.registerHook(
+  api.on(
     'message_sent',
     async (event: any) => {
-      console.log('[memtap] message:sent hook FIRED, ctx keys:', Object.keys(event?.context || {}).join(','));
+      console.log('[memtap] message_sent hook FIRED, ctx keys:', Object.keys(event?.context || {}).join(','));
       const cfg = getConfig(api);
 
       const ctx = event?.context || {};
@@ -3501,7 +3497,7 @@ You have a persistent knowledge graph powered by xmem. Use it actively!
   const lastRescanAt = new Map<string, number>();
   const RESCAN_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2 hours
 
-  api.registerHook(
+  api.on(
     'heartbeat',
     async (event: any) => {
       const baseCfg = getConfig(api);
@@ -3547,10 +3543,6 @@ You have a persistent knowledge graph powered by xmem. Use it actively!
       if (Math.random() < 0.05) {
         await neuralMaintenance();
       }
-    },
-    {
-      name: 'memtap.dream-consolidation',
-      description: 'Periodic deep workspace rescan (2h) + dream-cycle + neural maintenance. Multi-agent aware.',
     }
   );
 
